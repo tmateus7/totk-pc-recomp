@@ -12,6 +12,7 @@ An experimental fork of [TotK Recomp](https://github.com/valentderah/totk-pc-rec
 ### Authentic HD Rumble (RenHDrum v0.7.1)
 Integrates `renhdrum.dll` / `librenhdrum.so` for native Switch HD Rumble translation and controller-specific haptics (`hd_rumble = 1` by default, with live fallback to built-in two-motor rumble):
 - **Nintendo Switch Pro Controller** (USB and Bluetooth)
+- **Nintendo Switch 2 Pro Controller** (USB, experimental HD Rumble 2)
 - **Sony DualSense** (VCM HD Haptics, adaptive triggers, and controller speaker)
 - **Xbox One S** (impulse triggers)
 - **Steam Controller (2026)** (experimental grip HD Rumble)
