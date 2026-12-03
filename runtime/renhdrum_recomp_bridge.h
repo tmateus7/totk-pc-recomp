@@ -52,9 +52,33 @@ typedef struct RenHdcTriggerPreset RenHdcTriggerPreset;
    trigger director stops sending on that side until rh_trigger_preset(side, RENHDRUM_TRIG_OFF, 0.0f)
    is called. */
 void rh_trigger_preset(int side, uint8_t id, float level);
+
+#define RH_TRIG_F_MANUAL    (1u << 0)  /* Keep side on manual preset path even for OFF (no TriggerDirector takeover) */
+#define RH_TRIG_F_FORCE_OFF (1u << 1)  /* Cancel any active pulse or 200 ms soft-release immediately */
+#define RH_TRIG_F_FRESH     (1u << 2)  /* Recreate TriggerPreset handle so 80 ms impact cooldown never blocks */
+#define RH_TRIG_F_BEAT_TRI  (1u << 3)  /* Active preset overrides Tier-1 reactive trigger vibration */
+
+void rh_trigger_preset_ex(int side, uint8_t id, float level, uint32_t flags);
+void rh_trigger_mute_tri(int side, uint32_t duration_ms);
+int  rh_vcm_burst_push(int suppress_game, const float left4[4], const float right4[4]);
+void rh_vcm_burst_end(int clear_game);
+
 int rh_hd_triggers_on(void); /* 1 = DualSense HD Triggers on (core keys dualsense_haptics, dualsense_hd_haptics, dualsense_hd_triggers); game-state trigger layers check it before rh_trigger_preset */
 /* The game's last rumble amplitude 0..1 (the larger of both sides' al / ah), 0 when the last sample is older than 60 ms. */
 float rh_game_rumble_amp(void);
+/* Native Switch nn::hid rumble tracking & low-priority audio-driven VCM ducking gate (safe from any thread). */
+int   rh_native_rumble_active(uint32_t hold_ms);
+float rh_native_rumble_duck_gain(uint32_t hold_ms, uint32_t release_ms);
+enum {
+    RH_AUDIO_VCM_YIELD   = 0,  /* Duck/yield to native Switch nn::hid rumble */
+    RH_AUDIO_VCM_BLEND   = 1,  /* Blend via per-band max with native rumble (explosions) */
+    RH_AUDIO_VCM_REPLACE = 2,  /* Replace default hit rumble while custom combat hit plays */
+};
+int   rh_audio_vcm_set(float l_al, float l_fl, float l_ah, float l_fh,
+                       float r_al, float r_fl, float r_ah, float r_fh);
+int   rh_audio_vcm_set_ex(float l_al, float l_fl, float l_ah, float l_fh,
+                          float r_al, float r_fl, float r_ah, float r_fh, int mode);
+void  rh_audio_vcm_clear(void);
 
 /* Fallback HD Haptics+ constants when compiling against an older host/renhdrum.h (0.6.0 / 0.6.1). */
 #ifndef RENHDRUM_OPT_NEEDS_GAME_AUDIO
@@ -121,6 +145,7 @@ void rh_trigger_intent(int side, int intent, float level);
 int rh_game_audio_route(int cls);
 int rh_game_audio_push(uint32_t voice_id, int cls, const float *pcm, size_t frames, int channels, int rate);
 void rh_game_audio_headphones(int plugged);
+void rh_set_game_sounds_enabled(int on);
 
 /* BARS / BWAV sound classifier (optional; no-op / returns 0 on older DLLs). */
 int rh_sound_table_add_bars(const uint8_t *bytes, size_t len);

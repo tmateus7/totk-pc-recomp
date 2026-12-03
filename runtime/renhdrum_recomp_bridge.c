@@ -20,6 +20,7 @@
 #endif
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -357,6 +358,7 @@ typedef struct RhUserOpts {
     int dualsense_hd_haptics;
     int dualsense_volume;
     int dualsense_crisp_notes;
+    int dualsense_game_sounds;
     int xbox_enabled;
     int xbox_strength;
     int xbox_direct;
@@ -380,6 +382,7 @@ static RhUserOpts rh_read_opts(void) {
     if (u.dualsense_volume < 10) u.dualsense_volume = 10;
     if (u.dualsense_volume > 100) u.dualsense_volume = 100;
     u.dualsense_crisp_notes = rh_store_get_locked("dualsense_crisp_notes", 1) != 0;
+    u.dualsense_game_sounds = rh_store_get_locked("dualsense_game_sounds", 0) != 0;
     u.xbox_enabled = rh_store_get_locked("xbox_enabled", 1) != 0;
     u.xbox_strength = rh_store_get_locked("xbox_strength", 100);
     if (u.xbox_strength < 0) u.xbox_strength = 0;
@@ -560,6 +563,7 @@ static int rh_slot_claimed[RH_MAX_PADS];
 static int rh_slot_stand_in[RH_MAX_PADS];
 static volatile LONG rh_enabled = 1;
 static volatile LONG rh_enabled_host_set = 0;
+static volatile LONG rh_game_sounds_host_want = -1;
 
 static void rh_pads_clear_claimed(void) {
     AcquireSRWLockExclusive(&rh_pads_lock);
@@ -747,6 +751,7 @@ typedef struct RhDsSlot {
     int tri_fresh[2];
     RenHdcTriggerPreset *preset[2];
     LONG preset_gen[2];
+    uint32_t preset_flags_cur[2];
     int preset_active[2];
     uint32_t pulse_until_ms[2];   /* 6c round 1: until then an IMPACT_PULSE beats layer 1 (0 = none pending) */
     uint8_t preset_last[2][11];   /* the last bytes a running preset sent (6a: back after a layer-1 effect) */
@@ -755,6 +760,7 @@ typedef struct RhDsSlot {
     int dir_active[2];
     uint8_t bt_effect[2][11];
     int bt_effect_set[2];
+    int bt_trigger_dirty;
     int64_t at[2];
     int muted[2];
 } RhDsSlot;
@@ -766,6 +772,23 @@ static volatile LONG rh_presets_ready = 0;
 static volatile LONG rh_preset_packed[2];
 static volatile LONG rh_preset_gen[2];
 static volatile LONG rh_preset_manual[2];
+static volatile LONG rh_preset_flags[2];
+static volatile LONG rh_tri_mute_until_ms[2];
+
+static SRWLOCK rh_vcm_lock = SRWLOCK_INIT;
+static volatile LONG rh_vcm_active_fast = 0;
+static volatile LONG64 rh_vcm_burst_last_us = 0;
+static volatile LONG64 rh_native_rumble_us = 0;
+static volatile LONG rh_native_rumble_amp_milli[2];
+static volatile LONG rh_audio_vcm_active = 0;
+static volatile LONG64 rh_audio_vcm_exp_us = 0;
+static volatile LONG64 rh_audio_vcm_replace_us = 0;
+static float rh_audio_vcm_exp_sample[2][4]; /* guarded by rh_vcm_lock */
+static float rh_game_sample[2][4] = {{0.0f, 160.0f, 0.0f, 320.0f}, {0.0f, 160.0f, 0.0f, 320.0f}};
+static int64_t rh_game_sample_us[2];
+static int rh_vcm_active;
+static int rh_vcm_suppress;
+static float rh_vcm_sample[2][4] = {{0.0f, 160.0f, 0.0f, 320.0f}, {0.0f, 160.0f, 0.0f, 320.0f}};
 
 /* ---- Xbox One S state ---- */
 static SRWLOCK rh_xb_lock = SRWLOCK_INIT;
@@ -1032,6 +1055,7 @@ static void rh_ds_sync_hd_haptics_slot(int slot_idx) {
             if (rh_has_trigger_preset_api() && !slot->preset[s]) {
                 slot->preset[s] = rh.preset_create();
                 slot->preset_gen[s] = InterlockedCompareExchange(&rh_preset_gen[s], 0, 0);
+                slot->preset_flags_cur[s] = 0;
                 slot->preset_active[s] = 0;
                 slot->pulse_until_ms[s] = 0;
                 slot->tri_last_valid[s] = 0;
@@ -1051,6 +1075,7 @@ static void rh_ds_sync_hd_haptics_slot(int slot_idx) {
             if (slot->preset[s]) {
                 if (rh.preset_destroy) rh.preset_destroy(slot->preset[s]);
                 slot->preset[s] = NULL;
+                slot->preset_flags_cur[s] = 0;
                 slot->preset_active[s] = 0;
                 slot->pulse_until_ms[s] = 0;
                 off_triggers = 1;
@@ -1058,8 +1083,9 @@ static void rh_ds_sync_hd_haptics_slot(int slot_idx) {
         }
     }
 
+    int want_spk = want && u.dualsense_game_sounds;
     if (!slot->is_bt) {
-        if (want && (slot->audio_stream || slot->dev2) && !slot->speaker_on) {
+        if (want_spk && (slot->audio_stream || slot->dev2) && !slot->speaker_on) {
             AcquireSRWLockExclusive(&slot->dsp_lock);
             if (slot->dsp && rh.ds_set_speaker) {
                 rh.ds_set_speaker(slot->dsp, RENHDRUM_HD_HAPTICS_SPEAKER_PERCENT);
@@ -1071,7 +1097,7 @@ static void rh_ds_sync_hd_haptics_slot(int slot_idx) {
                 slot->speaker_logged = 1;
                 log_speaker = 1;
             }
-        } else if (!want && slot->speaker_on) {
+        } else if (!want_spk && slot->speaker_on) {
             AcquireSRWLockExclusive(&slot->dsp_lock);
             if (slot->dsp && rh.ds_set_speaker) {
                 rh.ds_set_speaker(slot->dsp, 0);
@@ -1083,10 +1109,11 @@ static void rh_ds_sync_hd_haptics_slot(int slot_idx) {
     } else {
         AcquireSRWLockExclusive(&slot->dsp_lock);
         if (slot->dsp && rh.ds_set_speaker) {
-            rh.ds_set_speaker(slot->dsp, bt36 ? RENHDRUM_HD_HAPTICS_SPEAKER_PERCENT : 0);
+            rh.ds_set_speaker(slot->dsp, (bt36 && want_spk) ? RENHDRUM_HD_HAPTICS_SPEAKER_PERCENT : 0);
         }
         if (!want) {
             memset(slot->bt_effect_set, 0, sizeof(slot->bt_effect_set));
+            slot->bt_trigger_dirty = 0;
         }
         ReleaseSRWLockExclusive(&slot->dsp_lock);
     }
@@ -1095,6 +1122,7 @@ static void rh_ds_sync_hd_haptics_slot(int slot_idx) {
     if (off_triggers) {
         AcquireSRWLockExclusive(&slot->dsp_lock);
         memset(slot->bt_effect_set, 0, sizeof(slot->bt_effect_set));
+        slot->bt_trigger_dirty = 0;
         ReleaseSRWLockExclusive(&slot->dsp_lock);
         if (rh.hd_trigger_block && sdl.send_effect) {
             for (int is_right = 0; is_right <= 1; is_right++) {
@@ -1313,11 +1341,16 @@ static DWORD WINAPI rh_ds_bt_worker(void *arg) {
         RenHdcDualSenseDsp *dsp = slot->dsp;
         int combined = slot->bt_report36 && rh.ds_build_bt36_report != NULL;
         int r = -1;
+        uint8_t state47[RENHDRUM_DS5_EFFECTS_SIZE];
+        int have_state = 0;
+        int trig_dirty = 0;
         if (dsp) {
             if (combined) {
-                uint8_t state47[RENHDRUM_DS5_EFFECTS_SIZE];
-                int have_state = rh_ds_build_bt_trigger_state(slot, state47);
+                have_state = rh_ds_build_bt_trigger_state(slot, state47);
+                trig_dirty = slot->bt_trigger_dirty;
                 r = rh.ds_build_bt36_report(dsp, have_state ? state47 : NULL, 0, report36);
+                if (r == 1) slot->bt_trigger_dirty = 0;
+                else if (r == 0 && trig_dirty && have_state) slot->bt_trigger_dirty = 0;
             } else if (rh.ds_build_bt_report) {
                 r = rh.ds_build_bt_report(dsp, RENHDRUM_DS5_BT_BUFFER_LENGTH_DEFAULT, report142);
             }
@@ -1347,6 +1380,12 @@ static DWORD WINAPI rh_ds_bt_worker(void *arg) {
                 sent++;
                 fails_in_row = 0;
             }
+        } else if (combined && r == 0 && trig_dirty && have_state && sdl.send_effect) {
+            void *joy = NULL;
+            AcquireSRWLockShared(&slot->lock);
+            if (slot->active) joy = slot->joy;
+            ReleaseSRWLockShared(&slot->lock);
+            if (joy) sdl.send_effect(joy, state47, RENHDRUM_DS5_EFFECTS_SIZE);
         }
 
         if (fails_in_row >= 50) {
@@ -1514,18 +1553,31 @@ static void rh_ds_trigger_step(int slot_idx, int64_t now_us, int is_right,
     AcquireSRWLockExclusive(&slot->lock);
     if (slot->active && slot->tri[is_right]) {
         uint32_t now_ms = (uint32_t)(now_us / 1000);
-        if (other_action && rh.tri_note_action) {
-            rh.tri_note_action(slot->tri[is_right], now_ms);
-        }
-        int fresh = slot->tri_fresh[is_right];
-        slot->tri_fresh[is_right] = 0;
-        const float *s = slot->tri_sample[is_right];
+        LONG m_until = InterlockedCompareExchange(&rh_tri_mute_until_ms[is_right], 0, 0);
+        int tri_muted = (m_until != 0 && (int32_t)((uint32_t)m_until - now_ms) > 0);
         uint8_t tri_eff[11];
-        int tri_changed = rh.tri_update(slot->tri[is_right], now_ms, depth,
+        int tri_changed = 0;
+        if (tri_muted) {
+            slot->tri_fresh[is_right] = 0;
+            memcpy(tri_eff, OFF_EFFECT11, 11);
+            if (slot->tri_last_valid[is_right]) {
+                slot->tri_last_valid[is_right] = 0;
+                memcpy(slot->tri_last[is_right], OFF_EFFECT11, 11);
+                tri_changed = 1;
+            }
+        } else {
+            if (other_action && rh.tri_note_action) {
+                rh.tri_note_action(slot->tri[is_right], now_ms);
+            }
+            int fresh = slot->tri_fresh[is_right];
+            slot->tri_fresh[is_right] = 0;
+            const float *s = slot->tri_sample[is_right];
+            tri_changed = rh.tri_update(slot->tri[is_right], now_ms, depth,
                                         s[0], s[1], s[2], s[3], fresh != 0, tri_eff);
-        if (tri_changed == 1) {
-            memcpy(slot->tri_last[is_right], tri_eff, 11);
-            slot->tri_last_valid[is_right] = (tri_eff[0] != 0x05);
+            if (tri_changed == 1) {
+                memcpy(slot->tri_last[is_right], tri_eff, 11);
+                slot->tri_last_valid[is_right] = (tri_eff[0] != 0x05);
+            }
         }
         if (use_dir) {
             if (slot->preset[is_right] && rh.preset_set && rh.preset_tick) {
@@ -1534,6 +1586,7 @@ static void rh_ds_trigger_step(int slot_idx, int64_t now_us, int is_right,
                 if (g != slot->preset_gen[is_right] || had_manual) {
                     uint8_t tmp11[11];
                     slot->preset_gen[is_right] = g;
+                    slot->preset_flags_cur[is_right] = 0;
                     rh.preset_set(slot->preset[is_right], RENHDRUM_TRIG_OFF, 0.0f, now_ms);
                     (void)rh.preset_tick(slot->preset[is_right], now_ms, tmp11);
                     slot->preset_active[is_right] = 0;
@@ -1556,53 +1609,111 @@ static void rh_ds_trigger_step(int slot_idx, int64_t now_us, int is_right,
             int was_dir = slot->dir_active[is_right];
             slot->dir_active[is_right] = 0;
             if (slot->preset[is_right] && rh.preset_set && rh.preset_tick) {
+                int force_off_now = 0;
                 LONG g = InterlockedCompareExchange(&rh_preset_gen[is_right], 0, 0);
                 if (g != slot->preset_gen[is_right]) {
                     slot->preset_gen[is_right] = g;
                     LONG packed = InterlockedCompareExchange(&rh_preset_packed[is_right], 0, 0);
+                    uint32_t flags = (uint32_t)InterlockedCompareExchange(&rh_preset_flags[is_right], 0, 0);
                     uint8_t pid = (uint8_t)((packed >> 16) & 0xFF);
                     float plvl = (float)(packed & 0xFFFF) / 1000.0f;
-                    rh.preset_set(slot->preset[is_right], pid, plvl, now_ms);
-                    if (pid == 12) {   /* IMPACT_PULSE: for RH_PULSE_BEATS_TRI_MS it beats layer 1 (plan 143 6c round 1) */
+                    slot->preset_flags_cur[is_right] = flags;
+                    if ((flags & RH_TRIG_F_FRESH) && rh.preset_create && rh.preset_destroy) {
+                        RenHdcTriggerPreset *fresh_p = rh.preset_create();
+                        if (fresh_p) {
+                            rh.preset_destroy(slot->preset[is_right]);
+                            slot->preset[is_right] = fresh_p;
+                        }
+                    }
+                    if (flags & RH_TRIG_F_FORCE_OFF) {
+                        rh.preset_set(slot->preset[is_right], RENHDRUM_TRIG_TENSION, 0.01f, now_ms);
+                        rh.preset_set(slot->preset[is_right], RENHDRUM_TRIG_OFF, 0.0f, now_ms);
+                        if (pid != RENHDRUM_TRIG_OFF) {
+                            rh.preset_set(slot->preset[is_right], pid, plvl, now_ms);
+                        }
+                    } else {
+                        rh.preset_set(slot->preset[is_right], pid, plvl, now_ms);
+                    }
+                    if (pid == RENHDRUM_TRIG_IMPACT_PULSE) {
                         slot->pulse_until_ms[is_right] = now_ms + RH_PULSE_BEATS_TRI_MS;
                         if (now_ms - pulse_log_ms[is_right] >= 200) {
                             pulse_log_ms[is_right] = now_ms;
                             log_pulse = 1;
                             log_pulse_tri = slot->tri_last_valid[is_right];
                         }
+                    } else {
+                        slot->pulse_until_ms[is_right] = 0;
+                        if (pid == RENHDRUM_TRIG_OFF && (flags & RH_TRIG_F_FORCE_OFF)) {
+                            slot->preset_active[is_right] = 0;
+                            memcpy(slot->preset_last[is_right], OFF_EFFECT11, 11);
+                            force_off_now = 1;
+                        }
                     }
                 }
-                const int in_pulse = slot->pulse_until_ms[is_right] && now_ms < slot->pulse_until_ms[is_right];
+                const int in_pulse = slot->pulse_until_ms[is_right] &&
+                                     (int32_t)(slot->pulse_until_ms[is_right] - now_ms) > 0;
+                int was_preset_active = slot->preset_active[is_right];
                 uint8_t p11[11];
                 int pt = rh.preset_tick(slot->preset[is_right], now_ms, p11);
-                /* Which bytes go out (plan 143 6c round 7), in this order: (a) a pulse is on: the preset's bytes; (b) layer 1 (the game's
-                   rumble-following trigger) has an effect: its new bytes whenever they change, whatever the preset does; (c) layer 1 has
-                   none: the preset's bytes (Off too); (d) layer 1 just went Off: the running preset's last bytes, else Off. */
                 if (pt == 1) {
                     slot->preset_active[is_right] = p11[0] != 0x05;
                     if (slot->preset_active[is_right]) memcpy(slot->preset_last[is_right], p11, 11);
                 }
-                if (in_pulse && pt == 1) {
-                    memcpy(effect11, p11, 11);
+                if (force_off_now) {
+                    slot->preset_active[is_right] = 0;
+                    memcpy(slot->preset_last[is_right], OFF_EFFECT11, 11);
+                    memcpy(effect11, slot->tri_last_valid[is_right] ? slot->tri_last[is_right] : OFF_EFFECT11, 11);
                     changed = 1;
-                } else if (in_pulse) {
-                    /* pulse holds the trigger */
-                } else if (slot->tri_last_valid[is_right]) {
-                    if (tri_changed == 1) memcpy(effect11, tri_eff, 11), changed = 1;
-                } else if (pt == 1) {
-                    memcpy(effect11, p11, 11);
-                    changed = 1;
-                } else if (tri_changed == 1) {
-                    memcpy(effect11, slot->preset_active[is_right] ? slot->preset_last[is_right] : OFF_EFFECT11, 11);
-                    changed = 1;
-                }
-                /* The pulse is over: give the trigger back to layer 1 if it has an effect, else the running preset, else Off. */
-                if (slot->pulse_until_ms[is_right] && !in_pulse) {
-                    slot->pulse_until_ms[is_right] = 0;
-                    if (!changed) {
-                        memcpy(effect11, slot->tri_last_valid[is_right] ? slot->tri_last[is_right]
-                                         : slot->preset_active[is_right] ? slot->preset_last[is_right] : OFF_EFFECT11, 11);
+                } else if (slot->preset_flags_cur[is_right] & RH_TRIG_F_BEAT_TRI) {
+                    if (in_pulse && pt == 1) {
+                        memcpy(effect11, p11, 11);
                         changed = 1;
+                    } else if (in_pulse) {
+                        /* pulse holds the trigger */
+                    } else if (slot->preset_active[is_right]) {
+                        if (pt == 1) memcpy(effect11, p11, 11), changed = 1;
+                    } else if (was_preset_active && !slot->preset_active[is_right]) {
+                        memcpy(effect11, slot->tri_last_valid[is_right] ? slot->tri_last[is_right] : OFF_EFFECT11, 11);
+                        changed = 1;
+                    } else if (slot->tri_last_valid[is_right]) {
+                        if (tri_changed == 1) memcpy(effect11, tri_eff, 11), changed = 1;
+                    } else if (pt == 1) {
+                        memcpy(effect11, p11, 11);
+                        changed = 1;
+                    } else if (tri_changed == 1) {
+                        memcpy(effect11, OFF_EFFECT11, 11);
+                        changed = 1;
+                    }
+                    if (slot->pulse_until_ms[is_right] && !in_pulse) {
+                        slot->pulse_until_ms[is_right] = 0;
+                        if (!changed) {
+                            memcpy(effect11, slot->preset_active[is_right] ? slot->preset_last[is_right]
+                                             : slot->tri_last_valid[is_right] ? slot->tri_last[is_right] : OFF_EFFECT11, 11);
+                            changed = 1;
+                        }
+                    }
+                } else {
+                    if (in_pulse && pt == 1) {
+                        memcpy(effect11, p11, 11);
+                        changed = 1;
+                    } else if (in_pulse) {
+                        /* pulse holds the trigger */
+                    } else if (slot->tri_last_valid[is_right]) {
+                        if (tri_changed == 1) memcpy(effect11, tri_eff, 11), changed = 1;
+                    } else if (pt == 1) {
+                        memcpy(effect11, p11, 11);
+                        changed = 1;
+                    } else if (tri_changed == 1) {
+                        memcpy(effect11, slot->preset_active[is_right] ? slot->preset_last[is_right] : OFF_EFFECT11, 11);
+                        changed = 1;
+                    }
+                    if (slot->pulse_until_ms[is_right] && !in_pulse) {
+                        slot->pulse_until_ms[is_right] = 0;
+                        if (!changed) {
+                            memcpy(effect11, slot->tri_last_valid[is_right] ? slot->tri_last[is_right]
+                                             : slot->preset_active[is_right] ? slot->preset_last[is_right] : OFF_EFFECT11, 11);
+                            changed = 1;
+                        }
                     }
                 }
             } else if (tri_changed == 1) {
@@ -1625,6 +1736,7 @@ static void rh_ds_trigger_step(int slot_idx, int64_t now_us, int is_right,
             AcquireSRWLockExclusive(&slot->dsp_lock);
             memcpy(slot->bt_effect[is_right], effect11, 11);
             slot->bt_effect_set[is_right] = 1;
+            slot->bt_trigger_dirty = 1;
             ReleaseSRWLockExclusive(&slot->dsp_lock);
         } else if (joy && rh.hd_trigger_block && sdl.send_effect) {
             uint8_t blk[RENHDRUM_DS5_EFFECTS_SIZE];
@@ -1668,6 +1780,7 @@ static int rh_ds_detach_slot(int slot_idx, int untrack_pad) {
     RenHdcDualSenseDsp *dsp = slot->dsp;
     slot->dsp = NULL;
     memset(slot->bt_effect_set, 0, sizeof(slot->bt_effect_set));
+    slot->bt_trigger_dirty = 0;
     ReleaseSRWLockExclusive(&slot->dsp_lock);
 
     /* Destroy audio stream under slot->lock (AudioCallback only takes dsp_lock, which sees dsp == NULL) */
@@ -1698,6 +1811,7 @@ static int rh_ds_detach_slot(int slot_idx, int untrack_pad) {
     slot->preset[0] = NULL;
     slot->preset[1] = NULL;
     slot->preset_gen[0] = slot->preset_gen[1] = 0;
+    slot->preset_flags_cur[0] = slot->preset_flags_cur[1] = 0;
     slot->preset_active[0] = slot->preset_active[1] = 0;
     slot->pulse_until_ms[0] = slot->pulse_until_ms[1] = 0;
     slot->tri_last_valid[0] = slot->tri_last_valid[1] = 0;
@@ -1959,14 +2073,17 @@ static DWORD WINAPI rh_worker(void *arg) {
         int64_t now_us = hos_now_ns() / 1000;
 
         /* 1. Pro Controller watchdog, tick, and wired-only 40 ms resend */
+        int vcm_busy = InterlockedCompareExchange(&rh_vcm_active_fast, 0, 0) != 0;
         int send_pkt = 0;
         void *target = NULL;
         AcquireSRWLockExclusive(&rh_lock);
         if (rh_engine) {
-            for (int s = 0; s < 2; s++) {
-                if (rh_at[s] && !rh_muted[s] && (now_us - rh_at[s] > RH_STALE_US)) {
-                    rh.push(rh_engine, now_us, s == 1, 0.0f, 160.0f, 0.0f, 320.0f);
-                    rh_muted[s] = 1;
+            if (!vcm_busy) {
+                for (int s = 0; s < 2; s++) {
+                    if (rh_at[s] && !rh_muted[s] && (now_us - rh_at[s] > RH_STALE_US)) {
+                        rh.push(rh_engine, now_us, s == 1, 0.0f, 160.0f, 0.0f, 320.0f);
+                        rh_muted[s] = 1;
+                    }
                 }
             }
             int r = rh.tick(rh_engine, now_us, pkt);
@@ -2138,16 +2255,18 @@ static DWORD WINAPI rh_worker(void *arg) {
 
             AcquireSRWLockExclusive(&slot->lock);
             if (slot->active && slot->dsp) {
-                for (int s = 0; s < 2; s++) {
-                    if (slot->at[s] && !slot->muted[s] && (now_us - slot->at[s] > RH_STALE_US)) {
-                        if (rh.ds_set_half_target) {
-                            AcquireSRWLockExclusive(&slot->dsp_lock);
-                            if (slot->dsp) {
-                                rh.ds_set_half_target(slot->dsp, s == 1, 0.0f, 160.0f, 0.0f, 320.0f);
+                if (!vcm_busy) {
+                    for (int s = 0; s < 2; s++) {
+                        if (slot->at[s] && !slot->muted[s] && (now_us - slot->at[s] > RH_STALE_US)) {
+                            if (rh.ds_set_half_target) {
+                                AcquireSRWLockExclusive(&slot->dsp_lock);
+                                if (slot->dsp) {
+                                    rh.ds_set_half_target(slot->dsp, s == 1, 0.0f, 160.0f, 0.0f, 320.0f);
+                                }
+                                ReleaseSRWLockExclusive(&slot->dsp_lock);
                             }
-                            ReleaseSRWLockExclusive(&slot->dsp_lock);
+                            slot->muted[s] = 1;
                         }
-                        slot->muted[s] = 1;
                     }
                 }
                 if (!slot->is_bt) {
@@ -2407,7 +2526,7 @@ static void rh_apply_settings_live(void) {
                 AcquireSRWLockExclusive(&slot->lock);
                 if (slot->active && slot->dsp) {
                     if (rh.ds_set_speaker && (slot->speaker_on || (slot->is_bt && slot->bt_report36))) {
-                        rh.ds_set_speaker(new_dsp, RENHDRUM_HD_HAPTICS_SPEAKER_PERCENT);
+                        rh.ds_set_speaker(new_dsp, u.dualsense_game_sounds ? RENHDRUM_HD_HAPTICS_SPEAKER_PERCENT : 0);
                     }
                     AcquireSRWLockExclusive(&slot->dsp_lock);
                     old_dsp = slot->dsp;
@@ -2706,6 +2825,10 @@ int rh_load(void) {
     if (rh.store_create && !rh_store) {
         rh_store = rh.store_create();
         rh_ini_load_locked();
+        LONG host_gs = InterlockedCompareExchange(&rh_game_sounds_host_want, -1, -1);
+        if (host_gs >= 0 && rh_store && rh.store_set) {
+            rh.store_set(rh_store, "dualsense_game_sounds", host_gs ? 1 : 0);
+        }
         ini_enable = rh_store_get_locked("enable_hd_rumble", 1);
     }
     if (rh_has_trigger_director_api() && !rh_dir) {
@@ -2966,6 +3089,7 @@ void rh_attach(void *pad) {
             slot->bt_report36 = 0;
             slot->preset[0] = slot->preset[1] = NULL;
             slot->preset_gen[0] = slot->preset_gen[1] = 0;
+            slot->preset_flags_cur[0] = slot->preset_flags_cur[1] = 0;
             slot->preset_active[0] = slot->preset_active[1] = 0;
             slot->pulse_until_ms[0] = slot->pulse_until_ms[1] = 0;
             slot->tri_last_valid[0] = slot->tri_last_valid[1] = 0;
@@ -2976,6 +3100,7 @@ void rh_attach(void *pad) {
             slot->at[0] = slot->at[1] = 0;
             slot->muted[0] = slot->muted[1] = 0;
             memset(slot->bt_effect_set, 0, sizeof(slot->bt_effect_set));
+            slot->bt_trigger_dirty = 0;
             InterlockedExchange(&slot->bt_warned, 0);
             ReleaseSRWLockExclusive(&slot->lock);
 
@@ -3036,6 +3161,7 @@ void rh_attach(void *pad) {
         slot->bt_report36 = 0;
         slot->preset[0] = slot->preset[1] = NULL;
         slot->preset_gen[0] = slot->preset_gen[1] = 0;
+        slot->preset_flags_cur[0] = slot->preset_flags_cur[1] = 0;
         slot->preset_active[0] = slot->preset_active[1] = 0;
         slot->pulse_until_ms[0] = slot->pulse_until_ms[1] = 0;
         slot->tri_last_valid[0] = slot->tri_last_valid[1] = 0;
@@ -3192,6 +3318,17 @@ void rh_shutdown(void) {
     InterlockedExchange(&rh_snd_tbl_ready, 0);
     InterlockedExchange(&rh_preset_manual[0], 0);
     InterlockedExchange(&rh_preset_manual[1], 0);
+    InterlockedExchange(&rh_preset_flags[0], 0);
+    InterlockedExchange(&rh_preset_flags[1], 0);
+    InterlockedExchange(&rh_tri_mute_until_ms[0], 0);
+    InterlockedExchange(&rh_tri_mute_until_ms[1], 0);
+
+    AcquireSRWLockExclusive(&rh_vcm_lock);
+    rh_vcm_active = 0;
+    rh_vcm_suppress = 0;
+    rh_game_sample_us[0] = rh_game_sample_us[1] = 0;
+    InterlockedExchange(&rh_vcm_active_fast, 0);
+    ReleaseSRWLockExclusive(&rh_vcm_lock);
 
     RenHdcTriggerDirector *dir = NULL;
     RenHdcSoundTable *tbl = NULL;
@@ -3234,6 +3371,32 @@ void rh_set_enabled(int on) {
     }
     ReleaseSRWLockShared(&rh_pads_lock);
     for (int i = 0; i < n; i++) rh_attach(pads[i]);
+}
+
+void rh_set_game_sounds_enabled(int on) {
+    LONG want = on ? 1 : 0;
+    InterlockedExchange(&rh_game_sounds_host_want, want);
+    if (InterlockedCompareExchange(&rh_load_tried_fast, 0, 0) == 0) rh_load();
+    int changed = 0;
+    AcquireSRWLockExclusive(&rh_store_lock);
+    if (rh_store && rh.store_set) {
+        int cur = rh_store_get_locked("dualsense_game_sounds", 0) != 0 ? 1 : 0;
+        if (cur != (int)want) {
+            if (rh.store_set(rh_store, "dualsense_game_sounds", (int32_t)want) == RENHDRUM_OK) {
+                changed = 1;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&rh_store_lock);
+    if (changed) {
+        rh_game_audio_sync_all();
+        for (int i = 0; i < RH_MAX_PADS; i++) {
+            rh_ds_sync_hd_haptics_slot(i);
+        }
+        rh_ini_save();
+        /* TEMP_RH_VCM_DBG: remove before final build/commit */
+        hos_log("[rh vcm dbg] speaker sync dualsense_game_sounds=%d", (int)want);
+    }
 }
 
 const char *rh_status_line(void) {
@@ -3310,13 +3473,9 @@ float rh_game_rumble_amp(void) {
     return (float)best / 1000.0f;
 }
 
-int rh_vibration(int side, float al, float fl, float ah, float fh) {
-    if (side < 0 || side > 1) return 0;
-    if (InterlockedCompareExchange(&rh_enabled, 1, 1) == 0) return 0;
+static int rh_push_raw_all_sinks(int side, int64_t now_us, float raw_al, float raw_ah,
+                                   float s_al, float fl, float s_ah, float fh, int update_tri) {
     int handled = 0;
-    int64_t now_us = hos_now_ns() / 1000;
-    float s_al = rh_shape_amp(al);
-    float s_ah = rh_shape_amp(ah);
 
     /* Pro Controller */
     AcquireSRWLockExclusive(&rh_lock);
@@ -3355,14 +3514,14 @@ int rh_vibration(int side, float al, float fl, float ah, float fh) {
                     }
                     ReleaseSRWLockExclusive(&slot->dsp_lock);
                 }
-                if (slot->tri[side]) {
-                    slot->tri_sample[side][0] = al;
+                if (update_tri && slot->tri[side]) {
+                    slot->tri_sample[side][0] = raw_al;
                     slot->tri_sample[side][1] = fl;
-                    slot->tri_sample[side][2] = ah;
+                    slot->tri_sample[side][2] = raw_ah;
                     slot->tri_sample[side][3] = fh;
                     slot->tri_fresh[side] = 1;
                     {
-                        float m = al > ah ? al : ah;
+                        float m = raw_al > raw_ah ? raw_al : raw_ah;
                         m = m < 0.0f ? 0.0f : (m > 1.0f ? 1.0f : m);
                         InterlockedExchange(&rh_game_amp_milli[side], (LONG)(m * 1000.0f + 0.5f));
                         InterlockedExchange64(&rh_game_amp_us[side], now_us);
@@ -3393,11 +3552,11 @@ int rh_vibration(int side, float al, float fl, float ah, float fh) {
     int xb_trig = 0;
     AcquireSRWLockExclusive(&rh_xb_lock);
     if (rh_xb) {
-        if (rh_xb_direct_mode && rh_xb_direct && rh.xb_direct_push) {
+        if (update_tri && rh_xb_direct_mode && rh_xb_direct && rh.xb_direct_push) {
             AcquireSRWLockShared(&rh_store_lock);
             if (rh_store) {
                 xb_direct_mask = rh.xb_direct_push(rh_xb_direct, rh_store, now_us, side == 1,
-                                                   al, ah, rh_xb_triggers != 0, xb_motors);
+                                                   raw_al, raw_ah, rh_xb_triggers != 0, xb_motors);
             }
             ReleaseSRWLockShared(&rh_store_lock);
             xb_target = rh_xb_joy;
@@ -3432,7 +3591,339 @@ int rh_vibration(int side, float al, float fl, float ah, float fh) {
     }
     ReleaseSRWLockExclusive(&rh_sv_lock);
 
+    return handled;
+}
+
+int rh_vibration(int side, float al, float fl, float ah, float fh) {
+    if (side < 0 || side > 1) return 0;
+    if (InterlockedCompareExchange(&rh_enabled, 1, 1) == 0) return 0;
+    int64_t now_us = hos_now_ns() / 1000;
+    int64_t rep_at = InterlockedCompareExchange64(&rh_audio_vcm_replace_us, 0, 0);
+    int64_t rep_age = now_us - rep_at;
+    if (rep_at > 0 && rep_age >= 0 && rep_age <= 45000LL &&
+        InterlockedCompareExchange(&rh_vcm_active_fast, 0, 0) == 0) {
+        return rh_all_pads_claimed() ? 1 : 0;
+    }
+    float nat_amp = al > ah ? al : ah;
+    InterlockedExchange(&rh_native_rumble_amp_milli[side], (LONG)(nat_amp * 1000.0f + 0.5f));
+    if (al > 0.02f || ah > 0.02f) {
+        InterlockedExchange64(&rh_native_rumble_us, now_us);
+        int64_t exp_at = InterlockedCompareExchange64(&rh_audio_vcm_exp_us, 0, 0);
+        int64_t exp_age = now_us - exp_at;
+        if (exp_at <= 0 || exp_age < 0 || exp_age > 30000LL || nat_amp >= 0.55f) {
+            InterlockedExchange(&rh_audio_vcm_active, 0);
+        }
+    }
+
+    int suppress = 0;
+    int vcm_on = 0;
+    int exp_vcm_on = 0;
+    float vcm[4] = {0};
+    float exp_vcm[4] = {0};
+    AcquireSRWLockExclusive(&rh_vcm_lock);
+    suppress = rh_vcm_suppress;
+    if (!suppress) {
+        rh_game_sample[side][0] = al;
+        rh_game_sample[side][1] = fl;
+        rh_game_sample[side][2] = ah;
+        rh_game_sample[side][3] = fh;
+        rh_game_sample_us[side] = now_us;
+    }
+    vcm_on = rh_vcm_active;
+    if (vcm_on) memcpy(vcm, rh_vcm_sample[side], sizeof(vcm));
+    else if (!suppress) {
+        int64_t exp_at = InterlockedCompareExchange64(&rh_audio_vcm_exp_us, 0, 0);
+        int64_t exp_age = now_us - exp_at;
+        if (exp_at > 0 && exp_age >= 0 && exp_age <= 30000LL) {
+            memcpy(exp_vcm, rh_audio_vcm_exp_sample[side], sizeof(exp_vcm));
+            exp_vcm_on = 1;
+        }
+    }
+    ReleaseSRWLockExclusive(&rh_vcm_lock);
+
+    if (suppress) {
+        return rh_all_pads_claimed() ? 1 : 0;
+    }
+    if (al <= 0.005f && ah <= 0.005f && !vcm_on && !exp_vcm_on &&
+        InterlockedCompareExchange(&rh_audio_vcm_active, 0, 0) != 0) {
+        /* Silent 60 Hz heartbeat while audio-driven VCM is active: preserve live VCM. */
+        return rh_all_pads_claimed() ? 1 : 0;
+    }
+
+    float s_al = rh_shape_amp(al);
+    float s_ah = rh_shape_amp(ah);
+    if (vcm_on) {
+        if (vcm[0] > s_al) { s_al = vcm[0]; fl = vcm[1]; }
+        if (vcm[2] > s_ah) { s_ah = vcm[2]; fh = vcm[3]; }
+    } else if (exp_vcm_on) {
+        if (exp_vcm[0] > s_al) { s_al = exp_vcm[0]; fl = exp_vcm[1]; }
+        if (exp_vcm[2] > s_ah) { s_ah = exp_vcm[2]; fh = exp_vcm[3]; }
+    }
+
+    int handled = rh_push_raw_all_sinks(side, now_us, al, ah, s_al, fl, s_ah, fh, 1);
     return (handled && rh_all_pads_claimed()) ? 1 : 0;
+}
+
+static float rh_clampf_range(float v, float lo, float hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+static float rh_soft_limit_amp(float a, float duck) {
+    if (!(a > 0.0f) || !(duck > 0.0f)) return 0.0f;
+    float x = a * duck;
+    float y = x <= 0.12f ? x : 0.12f + 0.60f * tanhf((x - 0.12f) / 0.78f);
+    return y < 0.0f ? 0.0f : y > 0.72f ? 0.72f : y;
+}
+
+int rh_vcm_burst_push(int suppress_game, const float left4[4], const float right4[4]) {
+    if (!left4 || !right4) return 0;
+    if (InterlockedCompareExchange(&rh_enabled, 1, 1) == 0) return 0;
+    int64_t now_us = hos_now_ns() / 1000;
+    float gcopy[2][4];
+    int gvalid[2] = {0, 0};
+
+    AcquireSRWLockExclusive(&rh_vcm_lock);
+    rh_vcm_active = 1;
+    rh_vcm_suppress = suppress_game ? 1 : 0;
+    memcpy(rh_vcm_sample[0], left4, sizeof(rh_vcm_sample[0]));
+    memcpy(rh_vcm_sample[1], right4, sizeof(rh_vcm_sample[1]));
+    InterlockedExchange64(&rh_vcm_burst_last_us, now_us);
+    InterlockedExchange(&rh_vcm_active_fast, 1);
+    InterlockedExchange(&rh_audio_vcm_active, 0);
+    if (!suppress_game) {
+        for (int s = 0; s < 2; s++) {
+            if (rh_game_sample_us[s] && (now_us - rh_game_sample_us[s] <= RH_STALE_US)) {
+                memcpy(gcopy[s], rh_game_sample[s], sizeof(gcopy[s]));
+                gvalid[s] = 1;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&rh_vcm_lock);
+
+    int handled = 0;
+    const float *req[2] = {left4, right4};
+    for (int s = 0; s < 2; s++) {
+        float s_al = rh_soft_limit_amp(req[s][0], 1.0f), fl = req[s][1];
+        float s_ah = rh_soft_limit_amp(req[s][2], 1.0f), fh = req[s][3];
+        if (gvalid[s]) {
+            float gal = rh_shape_amp(gcopy[s][0]);
+            float gah = rh_shape_amp(gcopy[s][2]);
+            if (gal > s_al) { s_al = gal; fl = gcopy[s][1]; }
+            if (gah > s_ah) { s_ah = gah; fh = gcopy[s][3]; }
+        }
+        handled |= rh_push_raw_all_sinks(s, now_us, 0.0f, 0.0f, s_al, fl, s_ah, fh, 0);
+    }
+    return handled;
+}
+
+void rh_vcm_burst_end(int clear_game) {
+    static const float neutral[4] = {0.0f, 160.0f, 0.0f, 320.0f};
+    int64_t now_us = hos_now_ns() / 1000;
+    float gcopy[2][4];
+    int gvalid[2] = {0, 0};
+
+    AcquireSRWLockExclusive(&rh_vcm_lock);
+    rh_vcm_active = 0;
+    rh_vcm_suppress = 0;
+    InterlockedExchange64(&rh_vcm_burst_last_us, 0);
+    InterlockedExchange(&rh_vcm_active_fast, 0);
+    if (clear_game) {
+        memcpy(rh_game_sample[0], neutral, sizeof(neutral));
+        memcpy(rh_game_sample[1], neutral, sizeof(neutral));
+        rh_game_sample_us[0] = rh_game_sample_us[1] = 0;
+    } else {
+        for (int s = 0; s < 2; s++) {
+            if (rh_game_sample_us[s] && (now_us - rh_game_sample_us[s] <= RH_STALE_US)) {
+                memcpy(gcopy[s], rh_game_sample[s], sizeof(gcopy[s]));
+                gvalid[s] = 1;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&rh_vcm_lock);
+
+    if (InterlockedCompareExchange(&rh_enabled, 1, 1) == 0) return;
+    for (int s = 0; s < 2; s++) {
+        float al = 0.0f, fl = 160.0f, ah = 0.0f, fh = 320.0f;
+        if (gvalid[s]) {
+            al = rh_shape_amp(gcopy[s][0]);
+            fl = gcopy[s][1];
+            ah = rh_shape_amp(gcopy[s][2]);
+            fh = gcopy[s][3];
+        }
+        rh_push_raw_all_sinks(s, now_us, 0.0f, 0.0f, al, fl, ah, fh, 0);
+    }
+}
+
+int rh_native_rumble_active(uint32_t hold_ms) {
+    int64_t at = InterlockedCompareExchange64(&rh_native_rumble_us, 0, 0);
+    if (at <= 0) return 0;
+    int64_t now_us = hos_now_ns() / 1000;
+    int64_t age = now_us - at;
+    return age >= 0 && age <= (int64_t)hold_ms * 1000LL;
+}
+
+float rh_native_rumble_duck_gain(uint32_t hold_ms, uint32_t release_ms) {
+    int64_t at = InterlockedCompareExchange64(&rh_native_rumble_us, 0, 0);
+    if (at <= 0) return 1.0f;
+    int64_t now_us = hos_now_ns() / 1000;
+    int64_t age = now_us - at;
+    if (age < 0) return 1.0f;
+    int64_t hold_us = (int64_t)hold_ms * 1000LL;
+    if (age < hold_us) return 0.0f;
+    if (release_ms == 0) return 1.0f;
+    int64_t rel_us = (int64_t)release_ms * 1000LL;
+    if (age >= hold_us + rel_us) return 1.0f;
+    return (float)(age - hold_us) / (float)rel_us;
+}
+
+static int rh_audio_vcm_push_ds(float l_al, float l_fl, float l_ah, float l_fh,
+                                float r_al, float r_fl, float r_ah, float r_fh) {
+    int64_t now_us = hos_now_ns() / 1000;
+    int handled = 0;
+    float s[2][4] = {{l_al, l_fl, l_ah, l_fh}, {r_al, r_fl, r_ah, r_fh}};
+    for (int i = 0; i < RH_MAX_PADS; i++) {
+        RhDsSlot *slot = &rh_ds_slots[i];
+        AcquireSRWLockExclusive(&slot->lock);
+        if (slot->active && slot->dsp) {
+            int ready = slot->is_bt
+                ? (InterlockedCompareExchange(&slot->bt_run, 1, 1) == 1)
+                : (slot->audio_stream != NULL || slot->dev2 != 0);
+            if (ready) {
+                if (rh.ds_set_half_target) {
+                    AcquireSRWLockExclusive(&slot->dsp_lock);
+                    if (slot->dsp) {
+                        for (int side = 0; side < 2; side++)
+                            rh.ds_set_half_target(slot->dsp, side == 1, s[side][0], s[side][1], s[side][2], s[side][3]);
+                    }
+                    ReleaseSRWLockExclusive(&slot->dsp_lock);
+                }
+                slot->at[0] = now_us;
+                slot->at[1] = now_us;
+                slot->muted[0] = 0;
+                slot->muted[1] = 0;
+                handled = 1;
+            }
+        }
+        ReleaseSRWLockExclusive(&slot->lock);
+    }
+    return handled;
+}
+
+int rh_audio_vcm_set_ex(float l_al, float l_fl, float l_ah, float l_fh,
+                         float r_al, float r_fl, float r_ah, float r_fh, int mode) {
+    if (InterlockedCompareExchange(&rh_enabled, 1, 1) == 0) return 0;
+    int64_t now_us = hos_now_ns() / 1000;
+    if (InterlockedCompareExchange(&rh_vcm_active_fast, 0, 0) != 0) {
+        int64_t bat = InterlockedCompareExchange64(&rh_vcm_burst_last_us, 0, 0);
+        if (bat > 0 && now_us >= bat && (now_us - bat) <= 250000LL) return 0;
+        AcquireSRWLockExclusive(&rh_vcm_lock);
+        rh_vcm_active = 0;
+        rh_vcm_suppress = 0;
+        InterlockedExchange64(&rh_vcm_burst_last_us, 0);
+        InterlockedExchange(&rh_vcm_active_fast, 0);
+        ReleaseSRWLockExclusive(&rh_vcm_lock);
+    }
+    float duck = 1.0f;
+    float nat_amp = 0.0f;
+    if (mode == RH_AUDIO_VCM_BLEND) {
+        InterlockedExchange64(&rh_audio_vcm_replace_us, 0);
+        duck = rh_native_rumble_duck_gain(50u, 60u);
+        int64_t nat_at = InterlockedCompareExchange64(&rh_native_rumble_us, 0, 0);
+        int64_t nat_age = now_us - nat_at;
+        if (nat_at > 0 && nat_age >= 0 && nat_age <= 60000LL) {
+            float m0 = (float)InterlockedCompareExchange(&rh_native_rumble_amp_milli[0], 0, 0) / 1000.0f;
+            float m1 = (float)InterlockedCompareExchange(&rh_native_rumble_amp_milli[1], 0, 0) / 1000.0f;
+            nat_amp = m0 > m1 ? m0 : m1;
+        }
+        float blend_floor = nat_amp < 0.85f ? rh_clampf_range(1.0f - nat_amp * 0.95f, 0.25f, 1.0f) : 0.0f;
+        if (duck < blend_floor) duck = blend_floor;
+    } else if (mode == RH_AUDIO_VCM_REPLACE) {
+        InterlockedExchange64(&rh_audio_vcm_exp_us, 0);
+        duck = 1.0f;
+        nat_amp = 0.0f;
+    } else {
+        InterlockedExchange64(&rh_audio_vcm_exp_us, 0);
+        InterlockedExchange64(&rh_audio_vcm_replace_us, 0);
+        duck = rh_native_rumble_duck_gain(120u, 80u);
+    }
+    if (duck <= 0.001f) {
+        InterlockedExchange64(&rh_audio_vcm_exp_us, 0);
+        InterlockedExchange64(&rh_audio_vcm_replace_us, 0);
+        rh_audio_vcm_clear();
+        return 0;
+    }
+    l_al = rh_soft_limit_amp(l_al, duck);
+    l_ah = rh_soft_limit_amp(l_ah, duck);
+    r_al = rh_soft_limit_amp(r_al, duck);
+    r_ah = rh_soft_limit_amp(r_ah, duck);
+    l_fl = rh_clampf_range(l_fl, 40.0f, 500.0f);
+    l_fh = rh_clampf_range(l_fh, 40.0f, 500.0f);
+    r_fl = rh_clampf_range(r_fl, 40.0f, 500.0f);
+    r_fh = rh_clampf_range(r_fh, 40.0f, 500.0f);
+    if (mode == RH_AUDIO_VCM_BLEND) {
+        float g[2][4] = {{0}};
+        int64_t gus[2] = {0, 0};
+        AcquireSRWLockExclusive(&rh_vcm_lock);
+        rh_audio_vcm_exp_sample[0][0] = l_al; rh_audio_vcm_exp_sample[0][1] = l_fl;
+        rh_audio_vcm_exp_sample[0][2] = l_ah; rh_audio_vcm_exp_sample[0][3] = l_fh;
+        rh_audio_vcm_exp_sample[1][0] = r_al; rh_audio_vcm_exp_sample[1][1] = r_fl;
+        rh_audio_vcm_exp_sample[1][2] = r_ah; rh_audio_vcm_exp_sample[1][3] = r_fh;
+        memcpy(g, rh_game_sample, sizeof(g));
+        gus[0] = rh_game_sample_us[0];
+        gus[1] = rh_game_sample_us[1];
+        ReleaseSRWLockExclusive(&rh_vcm_lock);
+        InterlockedExchange64(&rh_audio_vcm_exp_us, now_us);
+        if (nat_amp > 0.01f) {
+            if (gus[0] > 0 && (now_us - gus[0]) <= 60000LL) {
+                float gal = rh_shape_amp(g[0][0]), gah = rh_shape_amp(g[0][2]);
+                if (gal > l_al) { l_al = gal; l_fl = g[0][1]; }
+                if (gah > l_ah) { l_ah = gah; l_fh = g[0][3]; }
+            }
+            if (gus[1] > 0 && (now_us - gus[1]) <= 60000LL) {
+                float gal = rh_shape_amp(g[1][0]), gah = rh_shape_amp(g[1][2]);
+                if (gal > r_al) { r_al = gal; r_fl = g[1][1]; }
+                if (gah > r_ah) { r_ah = gah; r_fh = g[1][3]; }
+            }
+        }
+    }
+    int active = (l_al > 0.002f || l_ah > 0.002f || r_al > 0.002f || r_ah > 0.002f) ? 1 : 0;
+    if (mode == RH_AUDIO_VCM_REPLACE) {
+        InterlockedExchange64(&rh_audio_vcm_replace_us, active ? now_us : 0);
+    }
+    InterlockedExchange(&rh_audio_vcm_active, active);
+    int pushed = rh_audio_vcm_push_ds(l_al, l_fl, l_ah, l_fh, r_al, r_fl, r_ah, r_fh);
+    if (l_al > 0.02f || l_ah > 0.02f || r_al > 0.02f || r_ah > 0.02f) {
+        /* TEMP_RH_VCM_DBG: remove before final build/commit */
+        void rt_log(const char *fmt, ...);
+        static volatile LONG64 dbg_out_us;
+        static volatile LONG dbg_out_n;
+        int64_t prev = InterlockedCompareExchange64(&dbg_out_us, 0, 0);
+        if (now_us < prev || now_us - prev >= 60000LL) {
+            if (InterlockedCompareExchange64(&dbg_out_us, now_us, prev) == prev) {
+                if (InterlockedIncrement(&dbg_out_n) <= 100) {
+                    rt_log("[rh vcm dbg] vcm_out mode=%d duck=%.2f nat=%.2f L=(%.2f@%.0fHz,%.2f@%.0fHz) "
+                           "R=(%.2f@%.0fHz,%.2f@%.0fHz) pushed=%d",
+                           mode, duck, nat_amp, l_al, l_fl, l_ah, l_fh, r_al, r_fl, r_ah, r_fh, pushed);
+                }
+            }
+        }
+    }
+    return pushed;
+}
+
+int rh_audio_vcm_set(float l_al, float l_fl, float l_ah, float l_fh,
+                     float r_al, float r_fl, float r_ah, float r_fh) {
+    return rh_audio_vcm_set_ex(l_al, l_fl, l_ah, l_fh, r_al, r_fl, r_ah, r_fh, RH_AUDIO_VCM_YIELD);
+}
+
+void rh_audio_vcm_clear(void) {
+    InterlockedExchange64(&rh_audio_vcm_exp_us, 0);
+    InterlockedExchange64(&rh_audio_vcm_replace_us, 0);
+    if (InterlockedExchange(&rh_audio_vcm_active, 0) == 0) return;
+    if (InterlockedCompareExchange(&rh_enabled, 1, 1) == 0) return;
+    if (InterlockedCompareExchange(&rh_vcm_active_fast, 0, 0) != 0) return;
+    if (rh_native_rumble_active(120u)) return;
+    rh_audio_vcm_push_ds(0.0f, 160.0f, 0.0f, 320.0f, 0.0f, 160.0f, 0.0f, 320.0f);
 }
 
 void rh_permit(int on) {
@@ -3548,8 +4039,8 @@ int rh_option_set(const char *key, int value) {
         if (prev_triggers != on) {
             hos_log("renhdrum: hd triggers %s", on ? "on" : "off");
             if (!on) {
-                rh_trigger_preset(0, RENHDRUM_TRIG_OFF, 0.0f);
-                rh_trigger_preset(1, RENHDRUM_TRIG_OFF, 0.0f);
+                rh_trigger_preset_ex(0, RENHDRUM_TRIG_OFF, 0.0f, RH_TRIG_F_FORCE_OFF);
+                rh_trigger_preset_ex(1, RENHDRUM_TRIG_OFF, 0.0f, RH_TRIG_F_FORCE_OFF);
                 rh_trigger_intent(0, RENHDRUM_INTENT_NONE, 0.0f);
                 rh_trigger_intent(1, RENHDRUM_INTENT_NONE, 0.0f);
             }
@@ -3560,16 +4051,32 @@ int rh_option_set(const char *key, int value) {
     return RENHDRUM_OK;
 }
 
-void rh_trigger_preset(int side, uint8_t id, float level) {
+void rh_trigger_preset_ex(int side, uint8_t id, float level, uint32_t flags) {
     if (side != 0 && side != 1) return;
-    InterlockedExchange(&rh_preset_manual[side], (id == RENHDRUM_TRIG_OFF) ? 0 : 1);
+    InterlockedExchange(&rh_preset_manual[side], (flags & RH_TRIG_F_MANUAL) ? 1 : (id == RENHDRUM_TRIG_OFF) ? 0 : 1);
     if (InterlockedCompareExchange(&rh_presets_ready, 0, 0) == 0) return;
     int lvl_milli = 0;
     if (level > 0.0f) {
         lvl_milli = (level >= 1.0f) ? 1000 : (int)(level * 1000.0f + 0.5f);
     }
+    InterlockedExchange(&rh_preset_flags[side], (LONG)flags);
     InterlockedExchange(&rh_preset_packed[side], ((LONG)id << 16) | (LONG)lvl_milli);
     InterlockedIncrement(&rh_preset_gen[side]);
+}
+
+void rh_trigger_preset(int side, uint8_t id, float level) {
+    rh_trigger_preset_ex(side, id, level, 0);
+}
+
+void rh_trigger_mute_tri(int side, uint32_t duration_ms) {
+    if (side != 0 && side != 1) return;
+    if (duration_ms == 0) {
+        InterlockedExchange(&rh_tri_mute_until_ms[side], 0);
+        return;
+    }
+    uint32_t until = rh_now_ms() + duration_ms;
+    if (until == 0) until = 1;
+    InterlockedExchange(&rh_tri_mute_until_ms[side], (LONG)until);
 }
 
 int rh_hd_triggers_on(void) {
@@ -3590,6 +4097,10 @@ void rh_option_reset(void) {
     prev_triggers = rh_store_get_locked("dualsense_hd_triggers", 1) != 0 ? 1 : 0;
     if (rh_store && rh.store_reset) {
         res = rh.store_reset(rh_store);
+        LONG host_gs = InterlockedCompareExchange(&rh_game_sounds_host_want, -1, -1);
+        if (res == RENHDRUM_OK && host_gs >= 0 && rh.store_set) {
+            rh.store_set(rh_store, "dualsense_game_sounds", host_gs ? 1 : 0);
+        }
     }
     ReleaseSRWLockExclusive(&rh_store_lock);
     if (res != RENHDRUM_OK) return;
