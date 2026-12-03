@@ -74,6 +74,9 @@ static uint64_t handles[NH];         // file index + 1; 0 is free
 static uint32_t handle_ovl[NH];      // overlay slot + 1 of an open handle, 0 = original
 static PlatFile *handle_file[NH];    // the handle's open overlay file, when handle_ovl is set
 static uint8_t handle_audio_cat[NH];  // the open file's sound category (audio_cat.c), AUDIO_CAT_UNKNOWN when not audio
+static uint8_t handle_audio_rh[NH];   // the open streamed file's RenHDrum sound class (0 when not classified by path)
+static uint8_t handle_audio_vcm[NH];  // the open streamed file's combat VCM kind (0 when not classified by path)
+static uint8_t handle_audio_mat[NH];  // the open streamed file's terrain material (0 when not classified by path)
 static Overlay *overlays;            // sorted by RomFS index after overlay_init
 static size_t noverlay, overlay_cap;
 static char **added;                 // RomFS paths of the added files, sorted; added[k] is index file_count + k
@@ -1652,6 +1655,94 @@ static void load_index(void) {
     rt_log("RomFS index %s: SHA-256 ok, %llu files, %zu bytes", path, (unsigned long long)file_count, index_size);
 }
 
+static int preload_bars_vcm(const char *path) {
+    int count = 0;
+    uint64_t idx = lower(path);
+    if (idx >= file_count || overlay_slot(idx)) return 0;
+    Entry e = entry(idx);
+    if (strcmp(entry_name(e), path) != 0 || e.size == 0 || e.size > (16u << 20)) return 0;
+    const uint8_t *comp = NULL;
+    uint8_t *comp_buf = NULL;
+    if (image_map) {
+        comp = image_map + e.offset;
+    } else if (image) {
+        comp_buf = malloc((size_t)e.size);
+        if (comp_buf && plat_file_pread(image, comp_buf, (uint32_t)e.size, e.offset) == (int64_t)e.size) {
+            comp = comp_buf;
+        }
+    }
+    if (comp) {
+        unsigned long long raw_sz = ZSTD_getFrameContentSize(comp, (size_t)e.size);
+        if (raw_sz != ZSTD_CONTENTSIZE_ERROR && raw_sz != ZSTD_CONTENTSIZE_UNKNOWN &&
+            raw_sz > 0 && raw_sz <= (16u << 20)) {
+            uint8_t *dec = malloc((size_t)raw_sz);
+            if (dec) {
+                size_t got = ZSTD_decompress(dec, (size_t)raw_sz, comp, (size_t)e.size);
+                if (!ZSTD_isError(got)) count = audio_cat_scan_bars_vcm(dec, (uint64_t)got);
+                free(dec);
+            }
+        }
+    }
+    free(comp_buf);
+    return count;
+}
+
+static void preload_stream_vcm_headers(void) {
+    static const char prefix[] = "Sound/Resource/Stream/";
+    const size_t plen = sizeof prefix - 1;
+    uint64_t lo = 0, hi = file_count;
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        if (strcmp(entry_name(entry(mid)), prefix) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    int preloaded = 0, preloaded_exp = 0, preloaded_surf = 0, preloaded_rain = 0, preloaded_loco = 0, preloaded_2d = 0;
+    for (uint64_t i = lo; i < file_count; i++) {
+        Entry e = entry(i);
+        const char *name = entry_name(e);
+        if (strncmp(name, prefix, plen) != 0) break;
+        if (e.size < 0x40 || overlay_slot(i)) continue;
+        int vcm = audio_cat_vcm_from_path(name);
+        int is_2d = (vcm >= AUDIO_VCM_UH_GRAB && vcm <= AUDIO_VCM_DIVE_WIND);
+        if (vcm != AUDIO_VCM_EXPLOSION && vcm != AUDIO_VCM_RAIN &&
+            vcm != AUDIO_VCM_SURF_FAST && vcm != AUDIO_VCM_SURF_EDGE &&
+            vcm != AUDIO_VCM_LAND && vcm != AUDIO_VCM_STEP_FAST &&
+            vcm != AUDIO_VCM_STEP_NAKED && vcm != AUDIO_VCM_WATER &&
+            vcm != AUDIO_VCM_WATER_DEEP && !is_2d) {
+            continue;
+        }
+        int mat = audio_cat_material_from_path(name);
+        size_t want = e.size < 512 ? (size_t)e.size : 512;
+        if (image_map) {
+            audio_cat_scan_bwav_vcm(image_map + e.offset, want, AUDIO_CAT_UNKNOWN, 0, vcm, mat);
+            preloaded++;
+            if (vcm == AUDIO_VCM_EXPLOSION) preloaded_exp++;
+            else if (vcm == AUDIO_VCM_RAIN) preloaded_rain++;
+            else if (vcm == AUDIO_VCM_SURF_FAST || vcm == AUDIO_VCM_SURF_EDGE) preloaded_surf++;
+            else if (is_2d) preloaded_2d++;
+            else preloaded_loco++;
+        } else if (image) {
+            uint8_t hdr[512];
+            int64_t got = plat_file_pread(image, hdr, (uint32_t)want, e.offset);
+            if (got >= 0x40) {
+                audio_cat_scan_bwav_vcm(hdr, (uint64_t)got, AUDIO_CAT_UNKNOWN, 0, vcm, mat);
+                preloaded++;
+                if (vcm == AUDIO_VCM_EXPLOSION) preloaded_exp++;
+                else if (vcm == AUDIO_VCM_RAIN) preloaded_rain++;
+                else if (vcm == AUDIO_VCM_SURF_FAST || vcm == AUDIO_VCM_SURF_EDGE) preloaded_surf++;
+                else if (is_2d) preloaded_2d++;
+                else preloaded_loco++;
+            }
+        }
+    }
+    int player_bars = preload_bars_vcm("Sound/Resource/Player.bars.zs");
+    int horse_bars = preload_bars_vcm("Sound/Resource/Horse.bars.zs");
+    /* TEMP_RH_VCM_DBG: remove before final build/commit */
+    rt_log("[rh vcm dbg] preloaded %d stream bwav headers (exp=%d surf=%d rain=%d loco=%d d2=%d mmap=%d player_bars=%d horse_bars=%d)",
+           preloaded, preloaded_exp, preloaded_surf, preloaded_rain, preloaded_loco, preloaded_2d,
+           image_map != NULL, player_bars, horse_bars);
+}
+
 static void init_once(void *param) {
     (void)param;
 #ifdef ROMFS_MISSING
@@ -1683,6 +1774,7 @@ static void init_once(void *param) {
         }
     }
     overlay_init();
+    preload_stream_vcm_headers();
     lw_end(LW_FILES);
     rt_log("RomFS ready: %llu files, %zu overlays, %zu added, %.2f s", (unsigned long long)file_count, noverlay,
            nadded, now_s() - t0);
@@ -1868,9 +1960,28 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
     // before a setting moves is classified by its later reads. A stream may start reading past its header (the
     // header came with the BARS bank), so the coefficients are taken from the image here.
     int cat = audio_cat_from_path(p);
-    if (cat != AUDIO_CAT_UNKNOWN && !ov && image_map && audio_cat_active()) {
+    int rh = audio_cat_rh_from_path(p);
+    int vcm = audio_cat_vcm_from_path(p);
+    int mat = audio_cat_material_from_path(p);
+    if (((cat != AUDIO_CAT_UNKNOWN && audio_cat_active()) || ((rh != 0 || vcm != 0) && audio_cat_rh_on())) &&
+        !ov && (image_map || image)) {
         Entry e = entry(i);
-        if (e.size >= 0x40) audio_cat_scan_bwav(image_map + e.offset, e.size < 4096 ? e.size : 4096, cat);
+        if (e.size >= 0x40) {
+            uint64_t want = e.size < 4096 ? e.size : 4096;
+            if (image_map) {
+                audio_cat_scan_bwav_vcm(image_map + e.offset, want,
+                                        audio_cat_active() ? cat : AUDIO_CAT_UNKNOWN, audio_cat_rh_on() ? rh : 0,
+                                        audio_cat_rh_on() ? vcm : 0, audio_cat_rh_on() ? mat : 0);
+            } else {
+                uint8_t hdr[4096];
+                int64_t got = plat_file_pread(image, hdr, (uint32_t)want, e.offset);
+                if (got >= 0x40) {
+                    audio_cat_scan_bwav_vcm(hdr, (uint64_t)got,
+                                            audio_cat_active() ? cat : AUDIO_CAT_UNKNOWN, audio_cat_rh_on() ? rh : 0,
+                                            audio_cat_rh_on() ? vcm : 0, audio_cat_rh_on() ? mat : 0);
+                }
+            }
+        }
     }
     plat_mutex_lock(&lock);
     for (unsigned j = 1; j < NH; j++)
@@ -1879,6 +1990,9 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
             handle_ovl[j] = ov;
             handle_file[j] = f;
             handle_audio_cat[j] = (uint8_t)cat;
+            handle_audio_rh[j] = (uint8_t)rh;
+            handle_audio_vcm[j] = (uint8_t)vcm;
+            handle_audio_mat[j] = (uint8_t)mat;
             *out = ROMFS_HANDLE_BASE + j;
             plat_mutex_unlock(&lock);
             open_note(p, ov);
@@ -1930,9 +2044,16 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
     }
     *out = done;
     uint64_t j = h - ROMFS_HANDLE_BASE;
-    if (handle_audio_cat[j] != AUDIO_CAT_UNKNOWN && done && audio_cat_active()) {
-        if (offset == 0) audio_cat_scan_bwav(buffer, done, handle_audio_cat[j]);
-        audio_cat_tag_range((uint64_t)(uintptr_t)buffer, done, handle_audio_cat[j]);
+    int do_cat = handle_audio_cat[j] != AUDIO_CAT_UNKNOWN && audio_cat_active();
+    int do_rh = handle_audio_rh[j] != 0 && audio_cat_rh_on();
+    int do_vcm = handle_audio_vcm[j] != 0 && audio_cat_rh_on();
+    if (done && (do_cat || do_rh || do_vcm)) {
+        int mat = do_vcm ? handle_audio_mat[j] : 0;
+        if (offset == 0)
+            audio_cat_scan_bwav_vcm(buffer, done, do_cat ? handle_audio_cat[j] : AUDIO_CAT_UNKNOWN,
+                                    do_rh ? handle_audio_rh[j] : 0, do_vcm ? handle_audio_vcm[j] : 0, mat);
+        audio_cat_tag_range_vcm((uint64_t)(uintptr_t)buffer, done, do_cat ? handle_audio_cat[j] : AUDIO_CAT_UNKNOWN,
+                                do_rh ? handle_audio_rh[j] : 0, do_vcm ? handle_audio_vcm[j] : 0, mat);
     }
     return 0;
 }
@@ -1957,6 +2078,9 @@ void romfs_close(uint64_t h) {
     handle_ovl[j] = 0;
     handle_file[j] = NULL;
     handle_audio_cat[j] = 0;
+    handle_audio_rh[j] = 0;
+    handle_audio_vcm[j] = 0;
+    handle_audio_mat[j] = 0;
     plat_mutex_unlock(&lock);
     if (of) plat_file_close(of);
 }
