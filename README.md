@@ -24,7 +24,7 @@ Switchable live in the in-game Controls menu (F1) or `totk.ini`:
 
 ### Game-Reactive Adaptive Triggers
 Reads Link's action state and Zonai shield device audio cues to drive DualSense L2/R2 resistance and feedback:
-- **Bow draw (R2)** and **Shield / Guard (L2)**, including shield impact edges and Zonai Flame Emitter / Cannon charge & launch feedback
+- **Bow draw (R2)** and **Shield / Guard (L2)*
 - Automatically relaxes triggers during **menus** and **dialogue**
 
 ### Audio-Driven VCM Haptics & Sound Classification
