@@ -17,8 +17,8 @@
 #include "cfg.h"
 #include "cheats.h"
 #include "fs.h"
-#include "gfx.h"
 #include "input.h"
+#include "gfx.h"
 #include "loadwin.h"
 #include "mods.h"
 #include "nvn_api.h"
@@ -157,6 +157,7 @@ void rt_boot_event(const char *what, Cpu *c, const char *detail) {
         stats_line();
         fflush(stdout);
         fflush(stderr);
+        input_shutdown();
         plat_exit(0);   // other guest threads are still running; nothing of theirs needs an orderly end
     }
     rt_fatal("boot: unknown boot event %s (%s) from %s", what, detail ? detail : "", at);
@@ -330,9 +331,10 @@ void rt_frame_presented(const tex_t *t, uint64_t n) {
     fs_save_flush();
     vk_pipeline_save();   // no-op without the Vulkan back end
     playtime_save();
+    input_record_save();
     prof_write();
     fflush(stderr);
-    input_haptics_stop();
+    input_shutdown();
     plat_exit(0);
 }
 

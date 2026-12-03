@@ -35,7 +35,7 @@ void opt_text(UiTextId text, bool warn = false);
 
 // The return value of every row: true when it changed the setting this frame.
 // inverted: the row shows "on" while the key is 0 (a setting whose key names the opposite).
-bool opt_toggle(const char *key, UiTextId label, UiTextId desc, bool inverted = false, const char *note = nullptr);
+bool opt_toggle(const char *key, UiTextId label, UiTextId desc, bool inverted = false);
 // One name per value of the key's cfg_meta values list, in its order. When the key has no fixed default (an empty
 // def), names[0] is the automatic choice (the key unset) and names[1..] follow the values. note: a short line under
 // the value in place of the "default" mark (NULL: none).
@@ -53,6 +53,8 @@ bool opt_button(const char *id, UiTextId label, UiTextId desc, const char *value
 // Ctrl+Down, the drawn arrows; movable rows only) or 0.
 int opt_text_row(const char *id, const char *label, const char *value, const char *note, const char *desc,
                  bool movable);
+int opt_value_row(const char *id, const char *label, const char *value, const char *note, const char *desc,
+                  bool arrows, bool is_default, bool *held_out);
 // Rows and text that are not settings of the cfg table: a label and description of the caller's own (the cheats of
 // the cheat files). opt_toggle_text shows on / off (value: shown instead, NULL for On / Off) and returns true on A, a
 // click, left or right; the caller changes its state. id: unique on the page, the environment check uses it.

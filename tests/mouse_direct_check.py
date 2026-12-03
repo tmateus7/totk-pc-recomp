@@ -13,14 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 HARNESS = r'''
 #include <assert.h>
 #include <stdio.h>
-#include "nvn_api.h"
 #include "mouse_direct.c"
 const int rt_game_version = TEST_GAME_VERSION;
-GfxStats gfx_counters;
-int menu_is_open(void) { return 0; }
-int menu_ui_open(const char *layout) { (void)layout; return 0; }
-int menu_cursor_nonplay(void) { return 0; }
-int movie_playing(void) { return 0; }
+uint64_t rt_guest_start_ns = 0;
 static int raw_x, raw_y, takes, captured=1, foreground=1, allowed=1, mode=1, patched=1, selecting;
 static float ratio=0.5f;
 static uint64_t now=1000000000;
@@ -833,21 +828,6 @@ void menu_toggle(void) { abort(); }
 void menu_perf_cycle(void) { abort(); }
 const char *input_action_name(int action) { (void)action;abort(); }
 void input_map_configure(void) { abort(); }
-int movie_playing(void) { return 0; }
-int menu_cursor_nonplay(void) { return 0; }
-int input_camera_playable(void) { return 1; }
-int input_camera_context(void) { return INPUT_CAM_FREE_ROAM; }
-void input_gameplay_state(InputGameplayState *out) { if (out) *out = (InputGameplayState){0}; }
-uint32_t input_take_gameplay_events(void) { return 0; }
-int input_has_gameplay_events(void) { return 0; }
-int menu_cursor_menu(void) { return 0; }
-int menu_cursor_map(void) { return 0; }
-int menu_cursor_dialogue(void) { return 0; }
-int menu_cursor_strip(void) { return 0; }
-int menu_cursor_camera(void) { return 0; }
-int menu_cursor_pointer(void) { return 0; }
-int menu_cursor_shortcut(void) { return 0; }
-void menu_cursor_poll(uint64_t *b) { (void)b; }
 int input_direct_mouse_active(void) { return 1; }
 int input_direct_mouse_enabled(void) { return 1; }
 static int row_calls, radial_calls, live_mouse;
@@ -857,11 +837,12 @@ void input_direct_mouse_row(int32_t dx,float sensitivity,uint64_t now,InputMouse
 void input_direct_mouse_radial(int32_t dx,int32_t dy,float sensitivity,float cursor[2],int32_t out[2]) {
     (void)dx;(void)dy;(void)sensitivity;radial_calls++;cursor[0]=1;out[0]=456;out[1]=789;
 }
-static const char *script_path;
+static const char *script_path, *record_path;
 static uint64_t test_tick;
 static int64_t test_world=-1;
 const char *cfg_get(const char *key) {
     if (!strcmp(key,"TOTK_INPUT_SCRIPT")) return script_path;
+    if (!strcmp(key,"TOTK_INPUT_RECORD")) return record_path;
     if (!strcmp(key,"TOTK_INPUT")) return "none";
     return NULL;
 }
@@ -902,6 +883,24 @@ int main(int argc,char **argv) {
     mouse_camera(right,3); assert(row_calls==2 && right[0]==123 && !right[1]);
     live_mouse=0; mouse_camera(right,3);
     assert(!input_direct_mouse_selector_active() && !right[0] && !right[1]);
+    char record_name[2048]; snprintf(record_name,sizeof record_name,"%s.record",script_path);
+    record_path=record_name; rec_state=0;
+    test_tick=30; test_world=100000;
+    int32_t held_left[2]={32767,0},held_right[2]={0,-32767};
+    rec_apply(1,held_left,held_right);
+    test_tick=40; test_world=200000;
+    input_record_save();
+    assert(!rec && rec_state==-1);
+    input_record_save();   // a second shutdown path or atexit cannot duplicate segments
+    rec_apply(1,held_left,held_right); assert(!rec && rec_state==-1);
+    FILE *recorded=fopen(record_path,"r"); assert(recorded);
+    char recorded_text[1024]={0}; size_t recorded_n=fread(recorded_text,1,sizeof recorded_text-1,recorded);
+    fclose(recorded);
+    assert(strstr(recorded_text,"@100.0 A 100.0\n"));
+    assert(strstr(recorded_text,"@100.0 LSTICK 32767 0 100.0\n"));
+    assert(strstr(recorded_text,"@100.0 RSTICK 0 -32767 100.0\n"));
+    assert(recorded_n==strlen(recorded_text));
+    puts("input recording: held button and both sticks saved once at shutdown; late polls stay disabled");
     puts("direct mouse: one-shot script replay, host-menu blocking and raw-count recording passed");
     puts("direct mouse: separate wheel/list routing, selector ownership and release passed");
 }
@@ -962,7 +961,9 @@ def main():
             subprocess.run([args.cc, '-O2', '-flto', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections', *(['-fuse-ld=lld', '-Wl,--exclude-all-symbols'] if os.name == 'nt' else []),
                             '-I', str(ROOT/'runtime'), '-I', str(args.deps), '-I', str(args.deps/'vma'),
                             str(source), *link, '-o', str(exe)], check=True)
-            subprocess.run([str(exe), str(script)], check=True)
+            for encoding in ('utf-8', 'utf-8-sig'):
+                script.write_text('10 MOUSE 123 -45\n20 MOUSE 1000 0\n@100 MOUSE -100 50\n', encoding=encoding)
+                subprocess.run([str(exe), str(script)], check=True)
 
 if __name__ == '__main__':
     main()

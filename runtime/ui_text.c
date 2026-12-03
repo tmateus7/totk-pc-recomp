@@ -38,6 +38,47 @@ typedef struct { const char *lang; const char *const *text; } Row;
 // AMD's FSR 4 libraries (Windows only), as the setup downloads them next to the executable.
 #define FFX_FILES "amd_fidelityfx_loader_vk.dll, amd_fidelityfx_upscaler_vk.dll"
 
+// HD Rumble menu strings (English fallback shared across menu languages).
+#define HD_RUMBLE_EN_TEXTS \
+    [UI_MENU_GROUP_HD_RUMBLE] = "HD Rumble", \
+    [UI_MENU_HD_RUMBLE] = "HD Rumble", \
+    [UI_MENU_HD_RUMBLE_DESC] = "Plays the game's HD Rumble in full detail on Switch Pro, DualSense (with HD Haptics), " \
+                               "Xbox One S and Steam Controller (2026). Off uses the standard two-motor rumble.", \
+    [UI_MENU_HD_TEST] = "Test rumble", \
+    [UI_MENU_HD_TEST_DESC] = "Sends a short test pulse to the connected controller.", \
+    [UI_MENU_HD_NO_CONTROLLER] = "Connect a controller to see its settings.", \
+    [UI_MENU_HD_OTHER] = "Other controllers", \
+    [UI_MENU_HD_OTHER_DESC] = "Configure HD Rumble settings for controller families not currently connected.", \
+    [UI_MENU_HD_ADVANCED] = "Advanced", \
+    [UI_MENU_HD_ADVANCED_DESC] = "Fine-tune per-controller HD Rumble parameters and reset to recommended defaults.", \
+    [UI_MENU_HD_RESET] = "Reset to recommended", \
+    [UI_MENU_HD_RESET_DESC] = "Restores every HD Rumble option to the core's recommended defaults in renhdrum.ini.", \
+    [UI_MENU_HD_RECOMMENDED] = "Recommended", \
+    [UI_MENU_HD_CUSTOM] = "Custom", \
+    [UI_MENU_HD_STEAM_GRIPS] = "Grips \xC2\xB7 Experimental", \
+    [UI_MENU_HD_STEAM_GRIPS_DESC] = "Follows the master switch. If rumble stops, close Steam or reconnect the controller.", \
+    [UI_MENU_HD_LINK_USB] = "USB", \
+    [UI_MENU_HD_LINK_BT] = "Bluetooth", \
+    [UI_MENU_HD_WRONG_LINK_USB] = "Not in use: the controller is connected by USB.", \
+    [UI_MENU_HD_WRONG_LINK_BT] = "Not in use: the controller is connected by Bluetooth.", \
+    [UI_MENU_HD_REQUIRES_PARENT] = "Turn on the parent option above to use this setting.", \
+    [UI_MENU_HD_FAM_GENERAL] = "General", \
+    [UI_MENU_HD_FAM_SWITCH] = "Switch Pro / Joy-Con", \
+    [UI_MENU_HD_FAM_SWITCH_USB] = "Switch Pro / Joy-Con (Wired)", \
+    [UI_MENU_HD_FAM_SWITCH_BT] = "Switch Pro / Joy-Con (Bluetooth)", \
+    [UI_MENU_HD_FAM_DUALSENSE] = "DualSense / Edge", \
+    [UI_MENU_HD_FAM_XBOX] = "Xbox", \
+    [UI_MENU_HD_FAM_STEAM] = "Steam Controller (2026)", \
+    [UI_MENU_HD_RUMBLE_TYPE] = "Rumble type", \
+    [UI_MENU_HD_RUMBLE_TYPE_DESC] = "Standard: regular rumble. HD Haptics: detailed haptic rumble through the voice coils. " \
+                                    "HD Haptics+: adds the controller speaker and reactive L2/R2 triggers over both USB and " \
+                                    "Bluetooth, plus game-aware triggers in supported games.", \
+    [UI_MENU_HD_TYPE_STANDARD] = "Standard", \
+    [UI_MENU_HD_TYPE_HD] = "HD Haptics", \
+    [UI_MENU_HD_TYPE_HD_PLUS] = "HD Haptics+", \
+    [UI_MENU_HD_TRIGGERS] = "Game-aware triggers", \
+    [UI_MENU_HD_CREDIT] = "Powered by RenHDrum (github.com/trzz1214/RenHDrum)"
+
 static const char *const text_en[UI_TEXT_COUNT] = {
     SWKBD("Text entry", "Enter a name", "Horse", "OK", "Cancel", "Controller: A = OK, B = Cancel"),
     // The SDL text entry draws with SDL's ASCII debug font, so these three exist in English only (the other rows fall
@@ -313,55 +354,6 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "Lower values make weak vibration stronger.",
     [UI_MENU_RUMBLE_TRIGGERS] = "Trigger vibration (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Vibrates the triggers of an Xbox controller too.",
-    [UI_MENU_GROUP_HD_SWITCH] = "Switch Controller (Switch 1 & 2)",
-    [UI_MENU_HD_RUMBLE] = "HD Rumble",
-    [UI_MENU_HD_RUMBLE_DESC] = "Uses native HD Rumble on Switch Pro Controller, Switch 2 Pro Controller (USB) and "
-                               "Joy-Con. Off: standard controller rumble.",
-    [UI_MENU_HD_BT_SPEED] = "Bluetooth send speed",
-    [UI_MENU_HD_BT_SPEED_DESC] = "How fast HD Rumble updates are sent over Bluetooth. Fast feels closest to wired. "
-                                 "Choose Balanced or Stable if your Bluetooth adapter drops rumble or inputs.",
-    [UI_MENU_HD_BT_STABLE] = "Stable", [UI_MENU_HD_BT_BALANCED] = "Balanced", [UI_MENU_HD_BT_FAST] = "Fast",
-    [UI_MENU_HD_CRISP] = "Crisp notes (Wired)",
-    [UI_MENU_HD_CRISP_DESC] = "Makes short impacts and musical notes feel sharper over USB.",
-    [UI_MENU_HD_BT_CRISP] = "Crisp notes (Bluetooth)",
-    [UI_MENU_HD_BT_CRISP_DESC] = "Makes short impacts and musical notes feel sharper over Bluetooth.",
-    [UI_MENU_GROUP_HD_DUALSENSE] = "DualSense",
-    [UI_MENU_DS_HAPTICS] = "DualSense Haptics",
-    [UI_MENU_DS_HAPTICS_DESC] = "HD Rumble for the PS5 DualSense controller. HD Haptics (default) adds controller "
-                                "speaker detail over USB and Bluetooth. Standard uses grip haptics only. Off: standard "
-                                "controller rumble.",
-    [UI_MENU_DS_HAPTICS_STANDARD] = "Standard",
-    [UI_MENU_DS_HAPTICS_HD] = "HD Haptics",
-    [UI_MENU_DS_VOLUME] = "Haptics volume",
-    [UI_MENU_DS_VOLUME_DESC] = "Strength of the DualSense haptics (10 % to 100 %).",
-    [UI_MENU_DS_CRISP] = "Crisp notes (Wired)",
-    [UI_MENU_DS_CRISP_DESC] = "Makes short impacts and musical notes feel sharper over USB.",
-    [UI_MENU_DS_BT_CRISP] = "Crisp notes (Bluetooth)",
-    [UI_MENU_DS_BT_CRISP_DESC] = "Makes short impacts feel sharper over Bluetooth (off by default for smoother wireless rumble).",
-    [UI_MENU_DS_TRIGGERS] = "Adaptive triggers",
-    [UI_MENU_DS_TRIGGERS_DESC] = "Game-reactive trigger resistance for drawing and firing the bow, abilities and "
-                                 "shielding. Choose Low, Medium (default) or High resistance, or Off.",
-    [UI_MENU_DS_TRIGGERS_LOW] = "Low",
-    [UI_MENU_DS_TRIGGERS_MEDIUM] = "Medium",
-    [UI_MENU_DS_TRIGGERS_HIGH] = "High",
-    [UI_MENU_DS_TRIGGER_VIBRATION] = "Trigger vibration",
-    [UI_MENU_DS_TRIGGER_VIBRATION_DESC] = "Adds reactive rumble pulses to L2 and R2 on impacts and explosions. "
-                                         "Works alongside adaptive trigger resistance.",
-    [UI_MENU_GROUP_HD_XBOX] = "Xbox Controller (Xbox One & Series X|S)",
-    [UI_MENU_XBOX_RUMBLE] = "Xbox One Rumble",
-    [UI_MENU_XBOX_RUMBLE_DESC] = "Translates Switch HD Rumble to all four motors on an Xbox One or Series X|S controller. "
-                                 "Off: standard controller rumble.",
-    [UI_MENU_XBOX_TRIGGERS] = "Trigger rumble (all 4 motors)",
-    [UI_MENU_XBOX_TRIGGERS_DESC] = "Adds trigger rumble pulses on impacts and beats when Xbox One Rumble is on.",
-    [UI_MENU_GROUP_HD_STEAM] = "Steam Controller (2026)",
-    [UI_MENU_STEAM_RUMBLE] = "Steam Controller HD Rumble",
-    [UI_MENU_STEAM_RUMBLE_DESC] = "HD Rumble for the Steam Controller (2026) grips (requires Steam Input off). "
-                                  "Off: standard controller rumble.",
-    [UI_MENU_STEAM_VOLUME] = "Haptics volume",
-    [UI_MENU_STEAM_VOLUME_DESC] = "Strength of the Steam Controller (2026) haptics (10 % to 100 %).",
-    [UI_MENU_STEAM_CRISP] = "Crisp notes",
-    [UI_MENU_STEAM_CRISP_DESC] = "Makes short impacts and musical notes feel sharper on the Steam Controller (2026).",
-    [UI_MENU_HD_LINK_WIRELESS] = "Wireless",
     [UI_MENU_PAD_LAYOUT] = "Button layout",
     [UI_MENU_PAD_LAYOUT_DESC] = "Which button is A. Nintendo: the right one, as on a Switch. Xbox: the bottom one, as "
                                 "labelled on an Xbox controller (cross on a PlayStation controller). Automatic picks "
@@ -769,6 +761,7 @@ static const char *const text_en[UI_TEXT_COUNT] = {
                                     "list.",
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "%u of its code patch sites are overridden by %s, which is higher in the list.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "It overrides %u code patch sites of %s, which is lower in the list.",
+    HD_RUMBLE_EN_TEXTS,
 };
 
 static const char *const text_ru[UI_TEXT_COUNT] = {
@@ -1043,55 +1036,6 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "Чем ниже значение, тем сильнее слабая вибрация.",
     [UI_MENU_RUMBLE_TRIGGERS] = "Вибрация триггеров (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Вибрация и в триггерах контроллера Xbox.",
-    [UI_MENU_GROUP_HD_SWITCH] = "Контроллер Switch (Switch 1 и 2)",
-    [UI_MENU_HD_RUMBLE] = "Вибрация HD Rumble",
-    [UI_MENU_HD_RUMBLE_DESC] = "Включает родную вибрацию HD Rumble на Switch Pro Controller, Switch 2 Pro Controller "
-                               "(USB) и Joy-Con. Выкл.: обычная вибрация геймпада.",
-    [UI_MENU_HD_BT_SPEED] = "Скорость отправки по Bluetooth",
-    [UI_MENU_HD_BT_SPEED_DESC] = "Как часто обновляется HD Rumble по Bluetooth. «Быстро» ближе всего к проводу. "
-                                 "Выберите «Сбаланс.» или «Стабильно», если адаптер теряет сигнал.",
-    [UI_MENU_HD_BT_STABLE] = "Стабильно", [UI_MENU_HD_BT_BALANCED] = "Сбаланс.", [UI_MENU_HD_BT_FAST] = "Быстро",
-    [UI_MENU_HD_CRISP] = "Чёткие ноты (по проводу)",
-    [UI_MENU_HD_CRISP_DESC] = "Делает короткие удары и музыкальные ноты более чёткими по USB.",
-    [UI_MENU_HD_BT_CRISP] = "Чёткие ноты (Bluetooth)",
-    [UI_MENU_HD_BT_CRISP_DESC] = "Делает короткие удары и музыкальные ноты более чёткими по Bluetooth.",
-    [UI_MENU_GROUP_HD_DUALSENSE] = "DualSense",
-    [UI_MENU_DS_HAPTICS] = "Тактильная отдача DualSense",
-    [UI_MENU_DS_HAPTICS_DESC] = "HD Rumble для контроллера PS5 DualSense. HD Haptics (по умолчанию) добавляет "
-                                "детали через динамик контроллера по USB и Bluetooth. «Обычная» использует только "
-                                "вибрацию рукояток. Выкл.: обычная вибрация геймпада.",
-    [UI_MENU_DS_HAPTICS_STANDARD] = "Обычная",
-    [UI_MENU_DS_HAPTICS_HD] = "HD Haptics",
-    [UI_MENU_DS_VOLUME] = "Громкость отдачи",
-    [UI_MENU_DS_VOLUME_DESC] = "Сила тактильной отдачи DualSense (от 10 % до 100 %).",
-    [UI_MENU_DS_CRISP] = "Чёткие ноты (по проводу)",
-    [UI_MENU_DS_CRISP_DESC] = "Делает короткие удары и музыкальные ноты более чёткими по USB.",
-    [UI_MENU_DS_BT_CRISP] = "Чёткие ноты (Bluetooth)",
-    [UI_MENU_DS_BT_CRISP_DESC] = "Делает короткие удары более чёткими по Bluetooth (выкл. по умолчанию для более плавной отдачи).",
-    [UI_MENU_DS_TRIGGERS] = "Адаптивные триггеры",
-    [UI_MENU_DS_TRIGGERS_DESC] = "Сопротивление триггеров в зависимости от действий в игре: натяжение и выстрел из лука, "
-                                 "способности и щит. Выберите низкое, среднее (по умолчанию), высокое или Выкл.",
-    [UI_MENU_DS_TRIGGERS_LOW] = "Низкое",
-    [UI_MENU_DS_TRIGGERS_MEDIUM] = "Среднее",
-    [UI_MENU_DS_TRIGGERS_HIGH] = "Высокое",
-    [UI_MENU_DS_TRIGGER_VIBRATION] = "Вибрация триггеров",
-    [UI_MENU_DS_TRIGGER_VIBRATION_DESC] = "Добавляет отклик на L2 и R2 при ударах и взрывах. "
-                                         "Работает вместе с сопротивлением адаптивных триггеров.",
-    [UI_MENU_GROUP_HD_XBOX] = "Контроллер Xbox (Xbox One и Series X|S)",
-    [UI_MENU_XBOX_RUMBLE] = "Вибрация Xbox One Rumble",
-    [UI_MENU_XBOX_RUMBLE_DESC] = "Переводит Switch HD Rumble на все четыре мотора контроллера Xbox One или Series X|S. "
-                                 "Выкл.: обычная вибрация геймпада.",
-    [UI_MENU_XBOX_TRIGGERS] = "Вибрация триггеров (все 4 мотора)",
-    [UI_MENU_XBOX_TRIGGERS_DESC] = "Добавляет короткие импульсы в триггерах при ударах, когда включена вибрация Xbox One Rumble.",
-    [UI_MENU_GROUP_HD_STEAM] = "Steam Controller (2026)",
-    [UI_MENU_STEAM_RUMBLE] = "Steam Controller HD Rumble",
-    [UI_MENU_STEAM_RUMBLE_DESC] = "HD Rumble в рукоятках Steam Controller (2026) (требуется отключённый Steam Input). "
-                                  "Выкл.: обычная вибрация геймпада.",
-    [UI_MENU_STEAM_VOLUME] = "Громкость отдачи",
-    [UI_MENU_STEAM_VOLUME_DESC] = "Сила отдачи Steam Controller (2026) (от 10 % до 100 %).",
-    [UI_MENU_STEAM_CRISP] = "Чёткие ноты",
-    [UI_MENU_STEAM_CRISP_DESC] = "Делает короткие удары и музыкальные ноты более чёткими на Steam Controller (2026).",
-    [UI_MENU_HD_LINK_WIRELESS] = "Беспроводной",
     [UI_MENU_PAD_LAYOUT] = "Раскладка кнопок",
     [UI_MENU_PAD_LAYOUT_DESC] = "Какая кнопка работает как A. Nintendo: правая, как на Switch. Xbox: нижняя, как "
                                 "подписано на контроллере Xbox (крест на контроллере PlayStation). Автоматически: "
@@ -1503,6 +1447,7 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_OVERRIDES_DATA] = "%u байт его изменений данных игры заменяют изменения мода %s, он ниже в списке.",
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "%u мест его патчей кода перекрыты модом %s, он выше в списке.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "Он перекрывает %u мест патчей кода мода %s, он ниже в списке.",
+    HD_RUMBLE_EN_TEXTS,
 };
 
 static const char *const text_pt_br[UI_TEXT_COUNT] = {
@@ -1672,55 +1617,6 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "Valores menores deixam a vibração fraca mais forte.",
     [UI_MENU_RUMBLE_TRIGGERS] = "Vibração dos gatilhos (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Também vibra os gatilhos de um controle de Xbox.",
-    [UI_MENU_GROUP_HD_SWITCH] = "Controle Switch (Switch 1 e 2)",
-    [UI_MENU_HD_RUMBLE] = "HD Rumble",
-    [UI_MENU_HD_RUMBLE_DESC] = "Usa o HD Rumble nativo no Switch Pro Controller, Switch 2 Pro Controller (USB) e "
-                               "Joy-Con. Desligado: vibração padrão do controle.",
-    [UI_MENU_HD_BT_SPEED] = "Velocidade de envio (Bluetooth)",
-    [UI_MENU_HD_BT_SPEED_DESC] = "Velocidade de envio do HD Rumble via Bluetooth. Rápido fica mais próximo ao cabo. "
-                                 "Escolha Equilibrado ou Estável se o adaptador perder sinal.",
-    [UI_MENU_HD_BT_STABLE] = "Estável", [UI_MENU_HD_BT_BALANCED] = "Equilibrado", [UI_MENU_HD_BT_FAST] = "Rápido",
-    [UI_MENU_HD_CRISP] = "Notas nítidas (Cabo)",
-    [UI_MENU_HD_CRISP_DESC] = "Deixa impactos curtos e notas musicais mais nítidos via USB.",
-    [UI_MENU_HD_BT_CRISP] = "Notas nítidas (Bluetooth)",
-    [UI_MENU_HD_BT_CRISP_DESC] = "Deixa impactos curtos e notas musicais mais nítidos via Bluetooth.",
-    [UI_MENU_GROUP_HD_DUALSENSE] = "DualSense",
-    [UI_MENU_DS_HAPTICS] = "Vibração háptica do DualSense",
-    [UI_MENU_DS_HAPTICS_DESC] = "HD Rumble para o controle PS5 DualSense. HD Haptics (padrão) adiciona detalhes pelo "
-                                "alto-falante do controle via USB e Bluetooth. Padrão usa apenas a vibração das "
-                                "pegadas. Desligado: vibração padrão do controle.",
-    [UI_MENU_DS_HAPTICS_STANDARD] = "Padrão",
-    [UI_MENU_DS_HAPTICS_HD] = "HD Haptics",
-    [UI_MENU_DS_VOLUME] = "Volume da vibração háptica",
-    [UI_MENU_DS_VOLUME_DESC] = "Intensidade da vibração háptica do DualSense (10 % a 100 %).",
-    [UI_MENU_DS_CRISP] = "Notas nítidas (Cabo)",
-    [UI_MENU_DS_CRISP_DESC] = "Deixa impactos curtos e notas musicais mais nítidos via USB.",
-    [UI_MENU_DS_BT_CRISP] = "Notas nítidas (Bluetooth)",
-    [UI_MENU_DS_BT_CRISP_DESC] = "Deixa impactos curtos mais nítidos via Bluetooth (desligado por padrão para uma vibração mais suave).",
-    [UI_MENU_DS_TRIGGERS] = "Gatilhos adaptáveis",
-    [UI_MENU_DS_TRIGGERS_DESC] = "Resistência dinâmica nos gatilhos ao tensionar e disparar o arco, usar habilidades e defender. "
-                                 "Escolha Baixa, Média (padrão), Alta ou Desligado.",
-    [UI_MENU_DS_TRIGGERS_LOW] = "Baixa",
-    [UI_MENU_DS_TRIGGERS_MEDIUM] = "Média",
-    [UI_MENU_DS_TRIGGERS_HIGH] = "Alta",
-    [UI_MENU_DS_TRIGGER_VIBRATION] = "Vibração dos gatilhos",
-    [UI_MENU_DS_TRIGGER_VIBRATION_DESC] = "Adiciona pulsos reativos em L2 e R2 em impactos e explosões. "
-                                         "Funciona junto com a resistência dos gatilhos adaptáveis.",
-    [UI_MENU_GROUP_HD_XBOX] = "Controle Xbox (Xbox One e Series X|S)",
-    [UI_MENU_XBOX_RUMBLE] = "Xbox One Rumble",
-    [UI_MENU_XBOX_RUMBLE_DESC] = "Traduz o HD Rumble do Switch para os quatro motores de um controle Xbox One ou Series X|S. "
-                                 "Desligado: vibração padrão do controle.",
-    [UI_MENU_XBOX_TRIGGERS] = "Vibração nos gatilhos (todos os 4 motores)",
-    [UI_MENU_XBOX_TRIGGERS_DESC] = "Adiciona pulsos nos gatilhos em impactos e batidas quando o Xbox One Rumble está ligado.",
-    [UI_MENU_GROUP_HD_STEAM] = "Steam Controller (2026)",
-    [UI_MENU_STEAM_RUMBLE] = "Steam Controller HD Rumble",
-    [UI_MENU_STEAM_RUMBLE_DESC] = "HD Rumble nas pegadas do Steam Controller (2026) (requer Steam Input desligado). "
-                                  "Desligado: vibração padrão do controle.",
-    [UI_MENU_STEAM_VOLUME] = "Volume da vibração háptica",
-    [UI_MENU_STEAM_VOLUME_DESC] = "Intensidade da vibração háptica do Steam Controller (2026) (10 % a 100 %).",
-    [UI_MENU_STEAM_CRISP] = "Notas nítidas",
-    [UI_MENU_STEAM_CRISP_DESC] = "Deixa impactos curtos e notas musicais mais nítidos no Steam Controller (2026).",
-    [UI_MENU_HD_LINK_WIRELESS] = "Sem fio",
     [UI_MENU_PAD_LAYOUT] = "Layout dos botões",
     [UI_MENU_PAD_LAYOUT_DESC] = "Qual botão é o A. Nintendo: o da direita, como no Switch. Xbox: o de baixo, como "
                                 "indicado no controle de Xbox (cruz no controle de PlayStation). Automático escolhe "
@@ -2275,6 +2171,7 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "%u pontos dos seus patches de código são sobrepostos por %s, que está acima na "
                                      "lista.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "Ele sobrepõe %u pontos dos patches de código de %s, que está abaixo na lista.",
+    HD_RUMBLE_EN_TEXTS,
 };
 
 // Simplified Chinese: this row covers the software keyboard and the whole menu, so the menu and the overlay read Chinese
@@ -2481,47 +2378,6 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "数值越低，弱振动越强。",
     [UI_MENU_RUMBLE_TRIGGERS] = "扳机振动（Xbox）",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Xbox 手柄的扳机也会振动。",
-    [UI_MENU_GROUP_HD_SWITCH] = "Switch 手柄（Switch 1 与 2）",
-    [UI_MENU_HD_RUMBLE] = "HD 震动",
-    [UI_MENU_HD_RUMBLE_DESC] = "为 Switch Pro 手柄、Switch 2 Pro 手柄（USB）和 Joy-Con 开启原生 HD 震动。关闭：使用标准手柄震动。",
-    [UI_MENU_HD_BT_SPEED] = "蓝牙发送速度",
-    [UI_MENU_HD_BT_SPEED_DESC] = "蓝牙下 HD 震动的更新速度。“快速”手感最接近有线；如果蓝牙出现丢包，请选择“均衡”或“稳定”。",
-    [UI_MENU_HD_BT_STABLE] = "稳定", [UI_MENU_HD_BT_BALANCED] = "均衡", [UI_MENU_HD_BT_FAST] = "快速",
-    [UI_MENU_HD_CRISP] = "清脆音符（有线）",
-    [UI_MENU_HD_CRISP_DESC] = "USB 连接时让短促冲击和音符更清晰。",
-    [UI_MENU_HD_BT_CRISP] = "清脆音符（蓝牙）",
-    [UI_MENU_HD_BT_CRISP_DESC] = "蓝牙连接时让短促冲击和音符更清晰。",
-    [UI_MENU_GROUP_HD_DUALSENSE] = "DualSense",
-    [UI_MENU_DS_HAPTICS] = "DualSense 触觉反馈",
-    [UI_MENU_DS_HAPTICS_DESC] = "为 PS5 DualSense 手柄开启 HD 震动。HD 触觉（默认）在有线与蓝牙下同时加入手柄扬声器细节；标准模式仅使用握把触觉；关闭则使用标准手柄震动。",
-    [UI_MENU_DS_HAPTICS_STANDARD] = "标准",
-    [UI_MENU_DS_HAPTICS_HD] = "HD 触觉",
-    [UI_MENU_DS_VOLUME] = "触觉反馈音量",
-    [UI_MENU_DS_VOLUME_DESC] = "DualSense 触觉反馈的强度（10 % 至 100 %）。",
-    [UI_MENU_DS_CRISP] = "清脆音符（有线）",
-    [UI_MENU_DS_CRISP_DESC] = "USB 连接时让短促冲击和音符更清晰。",
-    [UI_MENU_DS_BT_CRISP] = "清脆音符（蓝牙）",
-    [UI_MENU_DS_BT_CRISP_DESC] = "蓝牙连接时让短促冲击更清晰（默认关闭以保持无线震动平滑）。",
-    [UI_MENU_DS_TRIGGERS] = "自适应扳机",
-    [UI_MENU_DS_TRIGGERS_DESC] = "根据游戏动作动态提供扳机阻力，包括拉弓与射箭、能力与举盾。可选择低、中（默认）、高或关闭。",
-    [UI_MENU_DS_TRIGGERS_LOW] = "低",
-    [UI_MENU_DS_TRIGGERS_MEDIUM] = "中",
-    [UI_MENU_DS_TRIGGERS_HIGH] = "高",
-    [UI_MENU_DS_TRIGGER_VIBRATION] = "扳机振动",
-    [UI_MENU_DS_TRIGGER_VIBRATION_DESC] = "在撞击与爆炸瞬间为 L2 和 R2 加入扳机振动反馈，可与自适应扳机阻力同时使用。",
-    [UI_MENU_GROUP_HD_XBOX] = "Xbox 手柄（Xbox One 与 Series X|S）",
-    [UI_MENU_XBOX_RUMBLE] = "Xbox One 震动（Xbox One Rumble）",
-    [UI_MENU_XBOX_RUMBLE_DESC] = "将 Switch HD 震动转换为 Xbox One 或 Series X|S 手柄的四马达震动。关闭：使用标准手柄震动。",
-    [UI_MENU_XBOX_TRIGGERS] = "扳机震动（全部 4 个马达）",
-    [UI_MENU_XBOX_TRIGGERS_DESC] = "开启 Xbox One 震动时，在撞击与节拍瞬间加入扳机振动脉冲。",
-    [UI_MENU_GROUP_HD_STEAM] = "Steam Controller (2026)",
-    [UI_MENU_STEAM_RUMBLE] = "Steam Controller HD 震动",
-    [UI_MENU_STEAM_RUMBLE_DESC] = "为 Steam Controller (2026) 握把开启 HD 震动（需关闭 Steam 输入）。关闭：使用标准手柄震动。",
-    [UI_MENU_STEAM_VOLUME] = "触觉反馈音量",
-    [UI_MENU_STEAM_VOLUME_DESC] = "Steam Controller (2026) 触觉反馈的强度（10 % 至 100 %）。",
-    [UI_MENU_STEAM_CRISP] = "清脆音符",
-    [UI_MENU_STEAM_CRISP_DESC] = "在 Steam Controller (2026) 上让短促冲击和音符更清晰。",
-    [UI_MENU_HD_LINK_WIRELESS] = "无线",
     [UI_MENU_PAD_LAYOUT] = "按键布局",
     [UI_MENU_PAD_LAYOUT_DESC] = "哪个按键是 A。Nintendo：右侧按键，与 Switch 相同。Xbox：下方按键，"
                                 "与 Xbox 手柄上的标注一致（PlayStation 手柄上为叉键）。自动："
@@ -3086,6 +2942,7 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_OVERRIDES_DATA] = "它对游戏数据的修改中有 %u 字节取代了列表中更靠下的 %s 的修改。",
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "它有 %u 处代码补丁位置被列表中更靠上的 %s 覆盖。",
     [UI_MENU_MODS_OVERRIDES_CODE] = "它覆盖了 %u 处代码补丁位置，这些位置原属于列表中更靠下的 %s。",
+    HD_RUMBLE_EN_TEXTS,
 };
 
 // German
@@ -3432,55 +3289,6 @@ static const char *const text_de[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "Niedrigere Werte verstärken schwache Vibration.",
     [UI_MENU_RUMBLE_TRIGGERS] = "Trigger-Vibration (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Lässt auch die Trigger eines Xbox-Controllers vibrieren.",
-    [UI_MENU_GROUP_HD_SWITCH] = "Switch-Controller (Switch 1 & 2)",
-    [UI_MENU_HD_RUMBLE] = "HD-Vibration",
-    [UI_MENU_HD_RUMBLE_DESC] = "Nutzt native HD-Vibration auf Switch Pro Controller, Switch 2 Pro Controller (USB) und "
-                               "Joy-Con. Aus: normale Controller-Vibration.",
-    [UI_MENU_HD_BT_SPEED] = "Bluetooth-Sendetempo",
-    [UI_MENU_HD_BT_SPEED_DESC] = "Wie schnell HD-Vibrationsdaten per Bluetooth gesendet werden. Schnell fühlt sich fast "
-                                 "wie per Kabel an. Wähle Ausgewogen oder Stabil bei Verbindungsaussetzern.",
-    [UI_MENU_HD_BT_STABLE] = "Stabil", [UI_MENU_HD_BT_BALANCED] = "Ausgewogen", [UI_MENU_HD_BT_FAST] = "Schnell",
-    [UI_MENU_HD_CRISP] = "Klare Impulse (Kabel)",
-    [UI_MENU_HD_CRISP_DESC] = "Lässt kurze Stöße und Musiknoten per USB präziser wirken.",
-    [UI_MENU_HD_BT_CRISP] = "Klare Impulse (Bluetooth)",
-    [UI_MENU_HD_BT_CRISP_DESC] = "Lässt kurze Stöße und Musiknoten per Bluetooth präziser wirken.",
-    [UI_MENU_GROUP_HD_DUALSENSE] = "DualSense",
-    [UI_MENU_DS_HAPTICS] = "DualSense-Haptik",
-    [UI_MENU_DS_HAPTICS_DESC] = "HD-Vibration für den PS5-DualSense-Controller. HD Haptics (Standard) ergänzt Details "
-                                "über den Controller-Lautsprecher per USB und Bluetooth. Standard nutzt nur die "
-                                "Griff-Haptik. Aus: normale Controller-Vibration.",
-    [UI_MENU_DS_HAPTICS_STANDARD] = "Standard",
-    [UI_MENU_DS_HAPTICS_HD] = "HD Haptics",
-    [UI_MENU_DS_VOLUME] = "Haptik-Lautstärke",
-    [UI_MENU_DS_VOLUME_DESC] = "Stärke der DualSense-Haptik (10 % bis 100 %).",
-    [UI_MENU_DS_CRISP] = "Klare Impulse (Kabel)",
-    [UI_MENU_DS_CRISP_DESC] = "Lässt kurze Stöße und Musiknoten per USB präziser wirken.",
-    [UI_MENU_DS_BT_CRISP] = "Klare Impulse (Bluetooth)",
-    [UI_MENU_DS_BT_CRISP_DESC] = "Lässt kurze Stöße per Bluetooth präziser wirken (standardmäßig aus für weichere Vibration).",
-    [UI_MENU_DS_TRIGGERS] = "Adaptive Trigger",
-    [UI_MENU_DS_TRIGGERS_DESC] = "Spieldynamischer Trigger-Widerstand beim Spannen und Schießen des Bogens, bei Fähigkeiten "
-                                 "und beim Schild. Wähle Niedrig, Mittel (Standard), Hoch oder Aus.",
-    [UI_MENU_DS_TRIGGERS_LOW] = "Niedrig",
-    [UI_MENU_DS_TRIGGERS_MEDIUM] = "Mittel",
-    [UI_MENU_DS_TRIGGERS_HIGH] = "Hoch",
-    [UI_MENU_DS_TRIGGER_VIBRATION] = "Trigger-Vibration",
-    [UI_MENU_DS_TRIGGER_VIBRATION_DESC] = "Fügt reaktive Vibrationsimpulse auf L2 und R2 bei Treffern und Explosionen hinzu. "
-                                         "Funktioniert zusammen mit adaptivem Trigger-Widerstand.",
-    [UI_MENU_GROUP_HD_XBOX] = "Xbox-Controller (Xbox One & Series X|S)",
-    [UI_MENU_XBOX_RUMBLE] = "Xbox One Rumble",
-    [UI_MENU_XBOX_RUMBLE_DESC] = "Überträgt Switch-HD-Vibration auf alle vier Motoren eines Xbox-One- oder "
-                                 "Series-X|S-Controllers. Aus: normale Controller-Vibration.",
-    [UI_MENU_XBOX_TRIGGERS] = "Trigger-Vibration (alle 4 Motoren)",
-    [UI_MENU_XBOX_TRIGGERS_DESC] = "Fügt bei aktivem Xbox One Rumble Impulse in den Triggern bei Treffern hinzu.",
-    [UI_MENU_GROUP_HD_STEAM] = "Steam Controller (2026)",
-    [UI_MENU_STEAM_RUMBLE] = "Steam Controller HD Rumble",
-    [UI_MENU_STEAM_RUMBLE_DESC] = "HD-Vibration für die Griffe des Steam Controller (2026) (erfordert deaktiviertes Steam Input). "
-                                  "Aus: normale Controller-Vibration.",
-    [UI_MENU_STEAM_VOLUME] = "Haptik-Lautstärke",
-    [UI_MENU_STEAM_VOLUME_DESC] = "Stärke der Haptik des Steam Controller (2026) (10 % bis 100 %).",
-    [UI_MENU_STEAM_CRISP] = "Klare Impulse",
-    [UI_MENU_STEAM_CRISP_DESC] = "Lässt kurze Stöße und Musiknoten auf dem Steam Controller (2026) präziser wirken.",
-    [UI_MENU_HD_LINK_WIRELESS] = "Kabellos",
     [UI_MENU_PAD_LAYOUT] = "Tastenbelegung",
     [UI_MENU_PAD_LAYOUT_DESC] = "Welche Taste A ist. Nintendo: die rechte, wie auf der Switch. Xbox: die untere, wie "
                                 "auf einem Xbox-Controller beschriftet (Kreuz auf einem PlayStation-Controller). "
@@ -4044,6 +3852,33 @@ static const char *const text_de[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "%u seiner Codepatch-Stellen werden von %s überschrieben, das weiter oben in der "
                                      "Liste steht.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "Er überschreibt %u Codepatch-Stellen von %s, das weiter unten in der Liste steht.",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "Wird vorbereitet",
+    [UI_LW_STAGE_GPU] = "Grafik wird gestartet",
+    [UI_LW_STAGE_FILES] = "Spieldateien werden vorbereitet",
+    [UI_LW_STAGE_SHADERS] = "Shader werden geladen",
+    [UI_LW_STAGE_PIPELINES] = "Pipelines werden erstellt",
+    [UI_LW_STAGE_GAME] = "Spiel wird gestartet",
+    [UI_LW_FAILED] = "Das Spiel wurde beendet",
+    [UI_LW_FAILED_HINT] = "Das Protokoll unten nennt den Grund. Kopiere es für einen Fehlerbericht und schließe dann dieses "
+                          "Fenster.",
+    [UI_LW_VERSION] = "v%s · Spiel %s",
+    [UI_LW_COUNT] = "%s von %s",
+    [UI_LW_LEFT_ITEMS] = "noch %s",
+    [UI_LW_LEFT_SEC] = "noch etwa %d s",
+    [UI_LW_LEFT_MIN] = "noch etwa %d min",
+    [UI_LW_LEFT_FEW] = "noch wenige Sekunden",
+    [UI_LW_ALSO] = "Außerdem: %s",
+    [UI_LW_GAME_SEC] = "Das Spiel startet in etwa %d s",
+    [UI_LW_GAME_MIN] = "Das Spiel startet in etwa %d min",
+    [UI_LW_GAME_SOON] = "Das Spiel startet gleich",
+    [UI_LW_ELAPSED] = "Vergangen %d:%02d",
+    [UI_LW_DETAILS] = "Details",
+    [UI_LW_HIDE] = "Details ausblenden",
+    [UI_LW_COPY] = "Protokoll kopieren",
+    [UI_LW_COPIED] = "Kopiert",
+    [UI_LW_CLOSE] = "Schließen und Spiel beenden",
+    [UI_LW_THOUSANDS] = ".",
 };
 
 // French
@@ -4395,55 +4230,6 @@ static const char *const text_fr[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "Des valeurs plus basses renforcent les vibrations faibles.",
     [UI_MENU_RUMBLE_TRIGGERS] = "Vibration des gâchettes (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Fait aussi vibrer les gâchettes d'une manette Xbox.",
-    [UI_MENU_GROUP_HD_SWITCH] = "Manette Switch (Switch 1 et 2)",
-    [UI_MENU_HD_RUMBLE] = "Vibrations HD",
-    [UI_MENU_HD_RUMBLE_DESC] = "Utilise les vibrations HD natives sur manette Switch Pro, Switch 2 Pro (USB) et "
-                               "Joy-Con. Désactivé : vibrations standard.",
-    [UI_MENU_HD_BT_SPEED] = "Vitesse d'envoi Bluetooth",
-    [UI_MENU_HD_BT_SPEED_DESC] = "Fréquence d'envoi des vibrations HD en Bluetooth. Rapide est le plus proche du filaire. "
-                                 "Choisissez Équilibré ou Stable si l'adaptateur perd des signaux.",
-    [UI_MENU_HD_BT_STABLE] = "Stable", [UI_MENU_HD_BT_BALANCED] = "Équilibré", [UI_MENU_HD_BT_FAST] = "Rapide",
-    [UI_MENU_HD_CRISP] = "Notes nettes (Filaire)",
-    [UI_MENU_HD_CRISP_DESC] = "Rend les impacts courts et les notes musicales plus nets en USB.",
-    [UI_MENU_HD_BT_CRISP] = "Notes nettes (Bluetooth)",
-    [UI_MENU_HD_BT_CRISP_DESC] = "Rend les impacts courts et les notes musicales plus nets en Bluetooth.",
-    [UI_MENU_GROUP_HD_DUALSENSE] = "DualSense",
-    [UI_MENU_DS_HAPTICS] = "Retour haptique DualSense",
-    [UI_MENU_DS_HAPTICS_DESC] = "Vibrations HD pour la manette PS5 DualSense. HD Haptics (par défaut) ajoute des détails "
-                                "via le haut-parleur de la manette en USB et Bluetooth. Standard utilise uniquement les "
-                                "poignées. Désactivé : vibrations standard.",
-    [UI_MENU_DS_HAPTICS_STANDARD] = "Standard",
-    [UI_MENU_DS_HAPTICS_HD] = "HD Haptics",
-    [UI_MENU_DS_VOLUME] = "Volume haptique",
-    [UI_MENU_DS_VOLUME_DESC] = "Intensité du retour haptique DualSense (10 % à 100 %).",
-    [UI_MENU_DS_CRISP] = "Notes nettes (Filaire)",
-    [UI_MENU_DS_CRISP_DESC] = "Rend les impacts courts et les notes musicales plus nets en USB.",
-    [UI_MENU_DS_BT_CRISP] = "Notes nettes (Bluetooth)",
-    [UI_MENU_DS_BT_CRISP_DESC] = "Rend les impacts courts plus nets en Bluetooth (désactivé par défaut pour plus de douceur).",
-    [UI_MENU_DS_TRIGGERS] = "Gâchettes adaptatives",
-    [UI_MENU_DS_TRIGGERS_DESC] = "Résistance dynamique selon les actions en jeu : tension et tir à l'arc, pouvoirs et bouclier. "
-                                 "Choisissez Faible, Moyenne (par défaut), Élevée ou Désactivé.",
-    [UI_MENU_DS_TRIGGERS_LOW] = "Faible",
-    [UI_MENU_DS_TRIGGERS_MEDIUM] = "Moyenne",
-    [UI_MENU_DS_TRIGGERS_HIGH] = "Élevée",
-    [UI_MENU_DS_TRIGGER_VIBRATION] = "Vibration des gâchettes",
-    [UI_MENU_DS_TRIGGER_VIBRATION_DESC] = "Ajoute des impulsions sur L2 et R2 lors des impacts et explosions. "
-                                         "Fonctionne avec la résistance des gâchettes adaptatives.",
-    [UI_MENU_GROUP_HD_XBOX] = "Manette Xbox (Xbox One et Series X|S)",
-    [UI_MENU_XBOX_RUMBLE] = "Xbox One Rumble",
-    [UI_MENU_XBOX_RUMBLE_DESC] = "Traduit les vibrations HD Switch sur les quatre moteurs d'une manette Xbox One ou "
-                                 "Series X|S. Désactivé : vibrations standard.",
-    [UI_MENU_XBOX_TRIGGERS] = "Vibration des gâchettes (4 moteurs)",
-    [UI_MENU_XBOX_TRIGGERS_DESC] = "Ajoute des impulsions dans les gâchettes lors des impacts quand Xbox One Rumble est actif.",
-    [UI_MENU_GROUP_HD_STEAM] = "Steam Controller (2026)",
-    [UI_MENU_STEAM_RUMBLE] = "Steam Controller HD Rumble",
-    [UI_MENU_STEAM_RUMBLE_DESC] = "Vibrations HD dans les poignées du Steam Controller (2026) (Steam Input désactivé requis). "
-                                  "Désactivé : vibrations standard.",
-    [UI_MENU_STEAM_VOLUME] = "Volume haptique",
-    [UI_MENU_STEAM_VOLUME_DESC] = "Intensité du retour haptique du Steam Controller (2026) (10 % à 100 %).",
-    [UI_MENU_STEAM_CRISP] = "Notes nettes",
-    [UI_MENU_STEAM_CRISP_DESC] = "Rend les impacts courts et les notes musicales plus nets sur le Steam Controller (2026).",
-    [UI_MENU_HD_LINK_WIRELESS] = "Sans fil",
     [UI_MENU_PAD_LAYOUT] = "Disposition des boutons",
     [UI_MENU_PAD_LAYOUT_DESC] = "Quel bouton est A. Nintendo : celui de droite, comme sur une Switch. Xbox : celui du "
                                 "bas, comme indiqué sur une manette Xbox (croix sur une manette PlayStation). "
@@ -5025,6 +4811,33 @@ static const char *const text_fr[UI_TEXT_COUNT] = {
                                      "placé plus haut dans la liste.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "Il remplace %u emplacements de correctifs de code de %s, placé plus bas dans la "
                                     "liste.",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "Préparation",
+    [UI_LW_STAGE_GPU] = "Démarrage du rendu graphique",
+    [UI_LW_STAGE_FILES] = "Préparation des fichiers du jeu",
+    [UI_LW_STAGE_SHADERS] = "Chargement des shaders",
+    [UI_LW_STAGE_PIPELINES] = "Création des pipelines",
+    [UI_LW_STAGE_GAME] = "Démarrage du jeu",
+    [UI_LW_FAILED] = "Le jeu s'est arrêté",
+    [UI_LW_FAILED_HINT] = "Le journal ci-dessous en donne la raison. Copiez-le pour un rapport de bug, puis fermez cette "
+                          "fenêtre.",
+    [UI_LW_VERSION] = "v%s · jeu %s",
+    [UI_LW_COUNT] = "%s sur %s",
+    [UI_LW_LEFT_ITEMS] = "encore %s",
+    [UI_LW_LEFT_SEC] = "encore environ %d s",
+    [UI_LW_LEFT_MIN] = "encore environ %d min",
+    [UI_LW_LEFT_FEW] = "encore quelques secondes",
+    [UI_LW_ALSO] = "Aussi : %s",
+    [UI_LW_GAME_SEC] = "Le jeu démarre dans environ %d s",
+    [UI_LW_GAME_MIN] = "Le jeu démarre dans environ %d min",
+    [UI_LW_GAME_SOON] = "Le jeu démarre d'un instant à l'autre",
+    [UI_LW_ELAPSED] = "Écoulé %d:%02d",
+    [UI_LW_DETAILS] = "Détails",
+    [UI_LW_HIDE] = "Masquer les détails",
+    [UI_LW_COPY] = "Copier le journal",
+    [UI_LW_COPIED] = "Copié",
+    [UI_LW_CLOSE] = "Fermer et quitter le jeu",
+    [UI_LW_THOUSANDS] = " ",
 };
 
 // Spanish
@@ -5370,55 +5183,6 @@ static const char *const text_es[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "Los valores bajos refuerzan la vibración débil.",
     [UI_MENU_RUMBLE_TRIGGERS] = "Vibración de gatillos (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Hace vibrar también los gatillos de un mando Xbox.",
-    [UI_MENU_GROUP_HD_SWITCH] = "Mando Switch (Switch 1 y 2)",
-    [UI_MENU_HD_RUMBLE] = "Vibración HD",
-    [UI_MENU_HD_RUMBLE_DESC] = "Usa la vibración HD nativa en el mando Switch Pro, Switch 2 Pro (USB) y Joy-Con. "
-                               "Desactivado: vibración estándar.",
-    [UI_MENU_HD_BT_SPEED] = "Velocidad de envío Bluetooth",
-    [UI_MENU_HD_BT_SPEED_DESC] = "Frecuencia de actualización de vibración HD por Bluetooth. Rápido se siente más cercano "
-                                 "al cable. Elige Equilibrado o Estable si el adaptador pierde señal.",
-    [UI_MENU_HD_BT_STABLE] = "Estable", [UI_MENU_HD_BT_BALANCED] = "Equilibrado", [UI_MENU_HD_BT_FAST] = "Rápido",
-    [UI_MENU_HD_CRISP] = "Notas nítidas (Cable)",
-    [UI_MENU_HD_CRISP_DESC] = "Hace que los impactos cortos y notas musicales se sientan más nítidos por USB.",
-    [UI_MENU_HD_BT_CRISP] = "Notas nítidas (Bluetooth)",
-    [UI_MENU_HD_BT_CRISP_DESC] = "Hace que los impactos cortos y notas musicales se sientan más nítidos por Bluetooth.",
-    [UI_MENU_GROUP_HD_DUALSENSE] = "DualSense",
-    [UI_MENU_DS_HAPTICS] = "Respuesta háptica DualSense",
-    [UI_MENU_DS_HAPTICS_DESC] = "Vibración HD para el mando PS5 DualSense. HD Haptics (predeterminado) añade detalles "
-                                "por el altavoz del mando por USB y Bluetooth. Estándar usa solo los agarres. "
-                                "Desactivado: vibración estándar.",
-    [UI_MENU_DS_HAPTICS_STANDARD] = "Estándar",
-    [UI_MENU_DS_HAPTICS_HD] = "HD Haptics",
-    [UI_MENU_DS_VOLUME] = "Volumen háptico",
-    [UI_MENU_DS_VOLUME_DESC] = "Intensidad de la respuesta háptica del DualSense (10 % a 100 %).",
-    [UI_MENU_DS_CRISP] = "Notas nítidas (Cable)",
-    [UI_MENU_DS_CRISP_DESC] = "Hace que los impactos cortos y notas musicales se sientan más nítidos por USB.",
-    [UI_MENU_DS_BT_CRISP] = "Notas nítidas (Bluetooth)",
-    [UI_MENU_DS_BT_CRISP_DESC] = "Hace que los impactos cortos sean más nítidos por Bluetooth (desactivado por defecto).",
-    [UI_MENU_DS_TRIGGERS] = "Gatillos adaptativos",
-    [UI_MENU_DS_TRIGGERS_DESC] = "Resistencia dinámica según tus acciones en el juego: tensar y disparar el arco, poderes y escudo. "
-                                 "Elige Baja, Media (predeterminada), Alta o Desactivado.",
-    [UI_MENU_DS_TRIGGERS_LOW] = "Baja",
-    [UI_MENU_DS_TRIGGERS_MEDIUM] = "Media",
-    [UI_MENU_DS_TRIGGERS_HIGH] = "Alta",
-    [UI_MENU_DS_TRIGGER_VIBRATION] = "Vibración de gatillos",
-    [UI_MENU_DS_TRIGGER_VIBRATION_DESC] = "Añade pulsos reactivos en L2 y R2 en impactos y explosiones. "
-                                         "Funciona junto con la resistencia de los gatillos adaptativos.",
-    [UI_MENU_GROUP_HD_XBOX] = "Mando Xbox (Xbox One y Series X|S)",
-    [UI_MENU_XBOX_RUMBLE] = "Xbox One Rumble",
-    [UI_MENU_XBOX_RUMBLE_DESC] = "Traduce la vibración HD de Switch a los cuatro motores de un mando Xbox One o Series X|S. "
-                                 "Desactivado: vibración estándar.",
-    [UI_MENU_XBOX_TRIGGERS] = "Vibración en gatillos (4 motores)",
-    [UI_MENU_XBOX_TRIGGERS_DESC] = "Añade pulsos en los gatillos en impactos cuando Xbox One Rumble está activado.",
-    [UI_MENU_GROUP_HD_STEAM] = "Steam Controller (2026)",
-    [UI_MENU_STEAM_RUMBLE] = "Steam Controller HD Rumble",
-    [UI_MENU_STEAM_RUMBLE_DESC] = "Vibración HD en las empuñaduras del Steam Controller (2026) (requiere Steam Input desactivado). "
-                                  "Desactivado: vibración estándar.",
-    [UI_MENU_STEAM_VOLUME] = "Volumen háptico",
-    [UI_MENU_STEAM_VOLUME_DESC] = "Intensidad háptica del Steam Controller (2026) (10 % a 100 %).",
-    [UI_MENU_STEAM_CRISP] = "Notas nítidas",
-    [UI_MENU_STEAM_CRISP_DESC] = "Hace que los impactos cortos y notas musicales sean más nítidos en el Steam Controller (2026).",
-    [UI_MENU_HD_LINK_WIRELESS] = "Inalámbrico",
     [UI_MENU_PAD_LAYOUT] = "Distribución de botones",
     [UI_MENU_PAD_LAYOUT_DESC] = "Qué botón es A. Nintendo: el derecho, como en Switch. Xbox: el inferior, como está "
                                 "rotulado en un mando Xbox (cruz en un mando PlayStation). Automático elige Nintendo "
@@ -5989,6 +5753,33 @@ static const char *const text_es[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "%u de sus puntos de parche de código quedan anulados por %s, que está más "
                                      "arriba en la lista.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "Anula %u puntos de parche de código de %s, que está más abajo en la lista.",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "Preparando",
+    [UI_LW_STAGE_GPU] = "Iniciando los gráficos",
+    [UI_LW_STAGE_FILES] = "Preparando los archivos del juego",
+    [UI_LW_STAGE_SHADERS] = "Cargando shaders",
+    [UI_LW_STAGE_PIPELINES] = "Creando pipelines",
+    [UI_LW_STAGE_GAME] = "Iniciando el juego",
+    [UI_LW_FAILED] = "El juego se ha detenido",
+    [UI_LW_FAILED_HINT] = "El registro de abajo indica el motivo. Cópialo para un informe de errores y luego cierra esta "
+                          "ventana.",
+    [UI_LW_VERSION] = "v%s · juego %s",
+    [UI_LW_COUNT] = "%s de %s",
+    [UI_LW_LEFT_ITEMS] = "quedan %s",
+    [UI_LW_LEFT_SEC] = "quedan unos %d s",
+    [UI_LW_LEFT_MIN] = "quedan unos %d min",
+    [UI_LW_LEFT_FEW] = "quedan unos segundos",
+    [UI_LW_ALSO] = "Además: %s",
+    [UI_LW_GAME_SEC] = "El juego empieza en unos %d s",
+    [UI_LW_GAME_MIN] = "El juego empieza en unos %d min",
+    [UI_LW_GAME_SOON] = "El juego empieza en cualquier momento",
+    [UI_LW_ELAPSED] = "Transcurrido %d:%02d",
+    [UI_LW_DETAILS] = "Detalles",
+    [UI_LW_HIDE] = "Ocultar detalles",
+    [UI_LW_COPY] = "Copiar registro",
+    [UI_LW_COPIED] = "Copiado",
+    [UI_LW_CLOSE] = "Cerrar y salir del juego",
+    [UI_LW_THOUSANDS] = ".",
 };
 
 // Italian
@@ -6333,55 +6124,6 @@ static const char *const text_it[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "Valori più bassi rendono più forte la vibrazione debole.",
     [UI_MENU_RUMBLE_TRIGGERS] = "Vibrazione dei grilletti (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Fa vibrare anche i grilletti di un controller Xbox.",
-    [UI_MENU_GROUP_HD_SWITCH] = "Controller Switch (Switch 1 e 2)",
-    [UI_MENU_HD_RUMBLE] = "Vibrazione HD",
-    [UI_MENU_HD_RUMBLE_DESC] = "Usa la vibrazione HD nativa su Switch Pro Controller, Switch 2 Pro Controller (USB) e "
-                               "Joy-Con. Disattivato: vibrazione standard.",
-    [UI_MENU_HD_BT_SPEED] = "Velocità invio Bluetooth",
-    [UI_MENU_HD_BT_SPEED_DESC] = "Frequenza di aggiornamento della vibrazione HD via Bluetooth. Veloce è più simile al cavo. "
-                                 "Scegli Bilanciato o Stabile se l'adattatore perde segnale.",
-    [UI_MENU_HD_BT_STABLE] = "Stabile", [UI_MENU_HD_BT_BALANCED] = "Bilanciato", [UI_MENU_HD_BT_FAST] = "Veloce",
-    [UI_MENU_HD_CRISP] = "Note nitide (Cavo)",
-    [UI_MENU_HD_CRISP_DESC] = "Rende più nitidi gli impatti brevi e le note musicali via USB.",
-    [UI_MENU_HD_BT_CRISP] = "Note nitide (Bluetooth)",
-    [UI_MENU_HD_BT_CRISP_DESC] = "Rende più nitidi gli impatti brevi e le note musicali via Bluetooth.",
-    [UI_MENU_GROUP_HD_DUALSENSE] = "DualSense",
-    [UI_MENU_DS_HAPTICS] = "Feedback aptico DualSense",
-    [UI_MENU_DS_HAPTICS_DESC] = "Vibrazione HD per il controller PS5 DualSense. HD Haptics (predefinito) aggiunge dettagli "
-                                "tramite l'altoparlante del controller via USB e Bluetooth. Standard usa solo le "
-                                "impugnature. Disattivato: vibrazione standard.",
-    [UI_MENU_DS_HAPTICS_STANDARD] = "Standard",
-    [UI_MENU_DS_HAPTICS_HD] = "HD Haptics",
-    [UI_MENU_DS_VOLUME] = "Volume feedback aptico",
-    [UI_MENU_DS_VOLUME_DESC] = "Intensità del feedback aptico DualSense (dal 10 % al 100 %).",
-    [UI_MENU_DS_CRISP] = "Note nitide (Cavo)",
-    [UI_MENU_DS_CRISP_DESC] = "Rende più nitidi gli impatti brevi e le note musicali via USB.",
-    [UI_MENU_DS_BT_CRISP] = "Note nitide (Bluetooth)",
-    [UI_MENU_DS_BT_CRISP_DESC] = "Rende più nitidi gli impatti brevi via Bluetooth (disattivato di base per più fluidità).",
-    [UI_MENU_DS_TRIGGERS] = "Grilletti adattivi",
-    [UI_MENU_DS_TRIGGERS_DESC] = "Resistenza dinamica in base alle azioni di gioco: tensione e tiro con l'arco, poteri e scudo. "
-                                 "Scegli Bassa, Media (predefinita), Alta o Disattivato.",
-    [UI_MENU_DS_TRIGGERS_LOW] = "Bassa",
-    [UI_MENU_DS_TRIGGERS_MEDIUM] = "Media",
-    [UI_MENU_DS_TRIGGERS_HIGH] = "Alta",
-    [UI_MENU_DS_TRIGGER_VIBRATION] = "Vibrazione dei grilletti",
-    [UI_MENU_DS_TRIGGER_VIBRATION_DESC] = "Aggiunge impulsi reattivi su L2 e R2 durante impatti ed esplosioni. "
-                                         "Funziona insieme alla resistenza dei grilletti adattivi.",
-    [UI_MENU_GROUP_HD_XBOX] = "Controller Xbox (Xbox One e Series X|S)",
-    [UI_MENU_XBOX_RUMBLE] = "Xbox One Rumble",
-    [UI_MENU_XBOX_RUMBLE_DESC] = "Traduce la vibrazione HD di Switch sui quattro motori di un controller Xbox One o Series X|S. "
-                                 "Disattivato: vibrazione standard.",
-    [UI_MENU_XBOX_TRIGGERS] = "Vibrazione grilletti (tutti i 4 motori)",
-    [UI_MENU_XBOX_TRIGGERS_DESC] = "Aggiunge impulsi nei grilletti sugli impatti quando Xbox One Rumble è attivo.",
-    [UI_MENU_GROUP_HD_STEAM] = "Steam Controller (2026)",
-    [UI_MENU_STEAM_RUMBLE] = "Steam Controller HD Rumble",
-    [UI_MENU_STEAM_RUMBLE_DESC] = "Vibrazione HD nelle impugnature dello Steam Controller (2026) (richiede Steam Input disattivato). "
-                                  "Disattivato: vibrazione standard.",
-    [UI_MENU_STEAM_VOLUME] = "Volume feedback aptico",
-    [UI_MENU_STEAM_VOLUME_DESC] = "Intensità del feedback aptico dello Steam Controller (2026) (dal 10 % al 100 %).",
-    [UI_MENU_STEAM_CRISP] = "Note nitide",
-    [UI_MENU_STEAM_CRISP_DESC] = "Rende più nitidi gli impatti brevi e le note musicali sullo Steam Controller (2026).",
-    [UI_MENU_HD_LINK_WIRELESS] = "Wireless",
     [UI_MENU_PAD_LAYOUT] = "Disposizione dei pulsanti",
     [UI_MENU_PAD_LAYOUT_DESC] = "Quale pulsante è A. Nintendo: quello a destra, come su Switch. Xbox: quello in "
                                 "basso, come indicato su un controller Xbox (croce su un controller PlayStation). "
@@ -6955,6 +6697,33 @@ static const char *const text_it[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "%u dei suoi punti di patch del codice sono sostituiti da %s, che è più in alto "
                                      "nell'elenco.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "Sostituisce %u punti di patch del codice di %s, che è più in basso nell'elenco.",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "Preparazione",
+    [UI_LW_STAGE_GPU] = "Avvio della grafica",
+    [UI_LW_STAGE_FILES] = "Preparazione dei file di gioco",
+    [UI_LW_STAGE_SHADERS] = "Caricamento degli shader",
+    [UI_LW_STAGE_PIPELINES] = "Creazione delle pipeline",
+    [UI_LW_STAGE_GAME] = "Avvio del gioco",
+    [UI_LW_FAILED] = "Il gioco si è fermato",
+    [UI_LW_FAILED_HINT] = "Il registro qui sotto ne indica il motivo. Copialo per una segnalazione di bug, poi chiudi questa "
+                          "finestra.",
+    [UI_LW_VERSION] = "v%s · gioco %s",
+    [UI_LW_COUNT] = "%s di %s",
+    [UI_LW_LEFT_ITEMS] = "ne mancano %s",
+    [UI_LW_LEFT_SEC] = "mancano circa %d s",
+    [UI_LW_LEFT_MIN] = "mancano circa %d min",
+    [UI_LW_LEFT_FEW] = "mancano pochi secondi",
+    [UI_LW_ALSO] = "Inoltre: %s",
+    [UI_LW_GAME_SEC] = "Il gioco parte tra circa %d s",
+    [UI_LW_GAME_MIN] = "Il gioco parte tra circa %d min",
+    [UI_LW_GAME_SOON] = "Il gioco parte a momenti",
+    [UI_LW_ELAPSED] = "Trascorso %d:%02d",
+    [UI_LW_DETAILS] = "Dettagli",
+    [UI_LW_HIDE] = "Nascondi dettagli",
+    [UI_LW_COPY] = "Copia registro",
+    [UI_LW_COPIED] = "Copiato",
+    [UI_LW_CLOSE] = "Chiudi ed esci dal gioco",
+    [UI_LW_THOUSANDS] = ".",
 };
 
 // Dutch
@@ -7295,55 +7064,6 @@ static const char *const text_nl[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "Lagere waarden maken zwak trillen sterker.",
     [UI_MENU_RUMBLE_TRIGGERS] = "Triggertrilling (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Laat ook de triggers van een Xbox-controller trillen.",
-    [UI_MENU_GROUP_HD_SWITCH] = "Switch-controller (Switch 1 & 2)",
-    [UI_MENU_HD_RUMBLE] = "HD-trilfunctie",
-    [UI_MENU_HD_RUMBLE_DESC] = "Gebruikt native HD-trilfunctie op Switch Pro Controller, Switch 2 Pro Controller (USB) en "
-                               "Joy-Con. Uit: standaard trilling.",
-    [UI_MENU_HD_BT_SPEED] = "Bluetooth-verzendsnelheid",
-    [UI_MENU_HD_BT_SPEED_DESC] = "Hoe snel HD-trilupdates via Bluetooth worden verzonden. Snel voelt het meest als bedraad. "
-                                 "Kies Gebalanceerd of Stabiel als je adapter signaal verliest.",
-    [UI_MENU_HD_BT_STABLE] = "Stabiel", [UI_MENU_HD_BT_BALANCED] = "Gebalanceerd", [UI_MENU_HD_BT_FAST] = "Snel",
-    [UI_MENU_HD_CRISP] = "Scherpe noten (Bedraad)",
-    [UI_MENU_HD_CRISP_DESC] = "Laat korte schokken en muzieknoten scherper aanvoelen via USB.",
-    [UI_MENU_HD_BT_CRISP] = "Scherpe noten (Bluetooth)",
-    [UI_MENU_HD_BT_CRISP_DESC] = "Laat korte schokken en muzieknoten scherper aanvoelen via Bluetooth.",
-    [UI_MENU_GROUP_HD_DUALSENSE] = "DualSense",
-    [UI_MENU_DS_HAPTICS] = "DualSense-haptiek",
-    [UI_MENU_DS_HAPTICS_DESC] = "HD-trilfunctie voor de PS5 DualSense-controller. HD Haptics (standaard) voegt detail toe "
-                                "via de controllerluidspreker over USB en Bluetooth. Standaard gebruikt alleen de grepen. "
-                                "Uit: standaard trilling.",
-    [UI_MENU_DS_HAPTICS_STANDARD] = "Standaard",
-    [UI_MENU_DS_HAPTICS_HD] = "HD Haptics",
-    [UI_MENU_DS_VOLUME] = "Haptisch volume",
-    [UI_MENU_DS_VOLUME_DESC] = "Sterkte van de DualSense-haptiek (10 % tot 100 %).",
-    [UI_MENU_DS_CRISP] = "Scherpe noten (Bedraad)",
-    [UI_MENU_DS_CRISP_DESC] = "Laat korte schokken en muzieknoten scherper aanvoelen via USB.",
-    [UI_MENU_DS_BT_CRISP] = "Scherpe noten (Bluetooth)",
-    [UI_MENU_DS_BT_CRISP_DESC] = "Laat korte schokken scherper aanvoelen via Bluetooth (standaard uit voor vloeiender gevoel).",
-    [UI_MENU_DS_TRIGGERS] = "Adaptieve triggers",
-    [UI_MENU_DS_TRIGGERS_DESC] = "Dynamische triggerweerstand bij boogspannen en schieten, krachten en schild. "
-                                 "Kies Laag, Gemiddeld (standaard), Hoog of Uit.",
-    [UI_MENU_DS_TRIGGERS_LOW] = "Laag",
-    [UI_MENU_DS_TRIGGERS_MEDIUM] = "Gemiddeld",
-    [UI_MENU_DS_TRIGGERS_HIGH] = "Hoog",
-    [UI_MENU_DS_TRIGGER_VIBRATION] = "Triggertrilling",
-    [UI_MENU_DS_TRIGGER_VIBRATION_DESC] = "Voegt trillingspulsen toe op L2 en R2 bij klappen en explosies. "
-                                         "Werkt samen met adaptieve triggerweerstand.",
-    [UI_MENU_GROUP_HD_XBOX] = "Xbox-controller (Xbox One & Series X|S)",
-    [UI_MENU_XBOX_RUMBLE] = "Xbox One Rumble",
-    [UI_MENU_XBOX_RUMBLE_DESC] = "Vertaalt Switch HD-trilfunctie naar alle vier de motoren van een Xbox One- of Series X|S-controller. "
-                                 "Uit: standaard trilling.",
-    [UI_MENU_XBOX_TRIGGERS] = "Triggertrilling (alle 4 motoren)",
-    [UI_MENU_XBOX_TRIGGERS_DESC] = "Voegt pulsen in de triggers toe bij klappen wanneer Xbox One Rumble aan staat.",
-    [UI_MENU_GROUP_HD_STEAM] = "Steam Controller (2026)",
-    [UI_MENU_STEAM_RUMBLE] = "Steam Controller HD Rumble",
-    [UI_MENU_STEAM_RUMBLE_DESC] = "HD-trilfunctie in de grepen van de Steam Controller (2026) (vereist dat Steam Input uit staat). "
-                                  "Uit: standaard trilling.",
-    [UI_MENU_STEAM_VOLUME] = "Haptisch volume",
-    [UI_MENU_STEAM_VOLUME_DESC] = "Sterkte van de haptiek van de Steam Controller (2026) (10 % tot 100 %).",
-    [UI_MENU_STEAM_CRISP] = "Scherpe noten",
-    [UI_MENU_STEAM_CRISP_DESC] = "Laat korte schokken en muzieknoten scherper aanvoelen op de Steam Controller (2026).",
-    [UI_MENU_HD_LINK_WIRELESS] = "Draadloos",
     [UI_MENU_PAD_LAYOUT] = "Knopindeling",
     [UI_MENU_PAD_LAYOUT_DESC] = "Welke knop A is. Nintendo: de rechter, zoals op een Switch. Xbox: de onderste, zoals "
                                 "gelabeld op een Xbox-controller (kruis op een PlayStation-controller). Automatisch "
@@ -7904,6 +7624,32 @@ static const char *const text_nl[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "%u van zijn codepatchplaatsen worden overschreven door %s, dat hoger in de "
                                      "lijst staat.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "Hij overschrijft %u codepatchplaatsen van %s, dat lager in de lijst staat.",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "Voorbereiden",
+    [UI_LW_STAGE_GPU] = "Graphics starten",
+    [UI_LW_STAGE_FILES] = "Spelbestanden voorbereiden",
+    [UI_LW_STAGE_SHADERS] = "Shaders laden",
+    [UI_LW_STAGE_PIPELINES] = "Pipelines bouwen",
+    [UI_LW_STAGE_GAME] = "Spel starten",
+    [UI_LW_FAILED] = "Het spel is gestopt",
+    [UI_LW_FAILED_HINT] = "Het logboek hieronder zegt waarom. Kopieer het voor een foutmelding en sluit dan dit venster.",
+    [UI_LW_VERSION] = "v%s · spel %s",
+    [UI_LW_COUNT] = "%s van %s",
+    [UI_LW_LEFT_ITEMS] = "nog %s",
+    [UI_LW_LEFT_SEC] = "nog ongeveer %d s",
+    [UI_LW_LEFT_MIN] = "nog ongeveer %d min",
+    [UI_LW_LEFT_FEW] = "nog een paar seconden",
+    [UI_LW_ALSO] = "Ook: %s",
+    [UI_LW_GAME_SEC] = "Het spel start over ongeveer %d s",
+    [UI_LW_GAME_MIN] = "Het spel start over ongeveer %d min",
+    [UI_LW_GAME_SOON] = "Het spel start zo",
+    [UI_LW_ELAPSED] = "Verstreken %d:%02d",
+    [UI_LW_DETAILS] = "Details",
+    [UI_LW_HIDE] = "Details verbergen",
+    [UI_LW_COPY] = "Logboek kopiëren",
+    [UI_LW_COPIED] = "Gekopieerd",
+    [UI_LW_CLOSE] = "Sluiten en spel afsluiten",
+    [UI_LW_THOUSANDS] = ".",
 };
 
 // Japanese
@@ -8183,47 +7929,6 @@ static const char *const text_ja[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "値を下げると弱い振動が強くなります。",
     [UI_MENU_RUMBLE_TRIGGERS] = "トリガーの振動 (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Xbox コントローラーのトリガーも振動させます。",
-    [UI_MENU_GROUP_HD_SWITCH] = "Switch コントローラー (Switch 1 & 2)",
-    [UI_MENU_HD_RUMBLE] = "HD 振動",
-    [UI_MENU_HD_RUMBLE_DESC] = "Switch Pro コントローラー、Switch 2 Pro コントローラー (USB)、Joy-Con でネイティブの HD 振動を使います。オフ: 通常の振動。",
-    [UI_MENU_HD_BT_SPEED] = "Bluetooth 送信速度",
-    [UI_MENU_HD_BT_SPEED_DESC] = "Bluetooth で HD 振動を送る頻度です。「高速」は有線に最も近い感触になります。接続が不安定な場合は「バランス」または「安定」を選んでください。",
-    [UI_MENU_HD_BT_STABLE] = "安定", [UI_MENU_HD_BT_BALANCED] = "バランス", [UI_MENU_HD_BT_FAST] = "高速",
-    [UI_MENU_HD_CRISP] = "くっきりした振動 (有線)",
-    [UI_MENU_HD_CRISP_DESC] = "USB 接続時に短い衝撃や音符の表現をよりシャープにします。",
-    [UI_MENU_HD_BT_CRISP] = "くっきりした振動 (Bluetooth)",
-    [UI_MENU_HD_BT_CRISP_DESC] = "Bluetooth 接続時に短い衝撃や音符の表現をよりシャープにします。",
-    [UI_MENU_GROUP_HD_DUALSENSE] = "DualSense",
-    [UI_MENU_DS_HAPTICS] = "DualSense ハプティクス",
-    [UI_MENU_DS_HAPTICS_DESC] = "PS5 DualSense コントローラー向けの HD 振動です。HD ハプティクス (既定) は USB と Bluetooth の両方でスピーカーの細かな表現も加えます。標準はグリップの振動のみ使います。オフ: 通常の振動。",
-    [UI_MENU_DS_HAPTICS_STANDARD] = "標準",
-    [UI_MENU_DS_HAPTICS_HD] = "HD ハプティクス",
-    [UI_MENU_DS_VOLUME] = "ハプティクス音量",
-    [UI_MENU_DS_VOLUME_DESC] = "DualSense ハプティクスの強さ (10 % から 100 %)。",
-    [UI_MENU_DS_CRISP] = "くっきりした振動 (有線)",
-    [UI_MENU_DS_CRISP_DESC] = "USB 接続時に短い衝撃や音符の表現をよりシャープにします。",
-    [UI_MENU_DS_BT_CRISP] = "くっきりした振動 (Bluetooth)",
-    [UI_MENU_DS_BT_CRISP_DESC] = "Bluetooth 接続時に短い衝撃をよりシャープにします (滑らかな無線振動のため既定ではオフ)。",
-    [UI_MENU_DS_TRIGGERS] = "アダプティブトリガー",
-    [UI_MENU_DS_TRIGGERS_DESC] = "弓を引く・放つ、能力、盾構えなどの行動に合わせてトリガーの抵抗を変化させます。弱、中（既定）、強、またはオフから選択できます。",
-    [UI_MENU_DS_TRIGGERS_LOW] = "弱",
-    [UI_MENU_DS_TRIGGERS_MEDIUM] = "中",
-    [UI_MENU_DS_TRIGGERS_HIGH] = "強",
-    [UI_MENU_DS_TRIGGER_VIBRATION] = "トリガー振動",
-    [UI_MENU_DS_TRIGGER_VIBRATION_DESC] = "衝撃や爆発に合わせて L2 と R2 に振動パルスを加えます。アダプティブトリガーの抵抗と併用できます。",
-    [UI_MENU_GROUP_HD_XBOX] = "Xbox コントローラー (Xbox One & Series X|S)",
-    [UI_MENU_XBOX_RUMBLE] = "Xbox One Rumble",
-    [UI_MENU_XBOX_RUMBLE_DESC] = "Switch の HD 振動を Xbox One / Series X|S コントローラーの 4 つのモーターに変換します。オフ: 通常の振動。",
-    [UI_MENU_XBOX_TRIGGERS] = "トリガー振動 (全 4 モーター)",
-    [UI_MENU_XBOX_TRIGGERS_DESC] = "Xbox One Rumble がオンのとき、衝撃に合わせてトリガーにも振動を加えます。",
-    [UI_MENU_GROUP_HD_STEAM] = "Steam Controller (2026)",
-    [UI_MENU_STEAM_RUMBLE] = "Steam Controller HD 振動",
-    [UI_MENU_STEAM_RUMBLE_DESC] = "Steam Controller (2026) のグリップで HD 振動を使います (Steam 入力をオフにする必要があります)。オフ: 通常の振動。",
-    [UI_MENU_STEAM_VOLUME] = "ハプティクス音量",
-    [UI_MENU_STEAM_VOLUME_DESC] = "Steam Controller (2026) のハプティクスの強さ (10 % から 100 %)。",
-    [UI_MENU_STEAM_CRISP] = "くっきりした振動",
-    [UI_MENU_STEAM_CRISP_DESC] = "Steam Controller (2026) で短い衝撃や音符の表現をよりシャープにします。",
-    [UI_MENU_HD_LINK_WIRELESS] = "ワイヤレス",
     [UI_MENU_PAD_LAYOUT] = "ボタン配置",
     [UI_MENU_PAD_LAYOUT_DESC] = "どのボタンを A にするかです。Nintendo: Switch と同じく右のボタン。Xbox: Xbox コントローラーの表記どおり下のボタン "
                                 "(PlayStation コントローラーでは ×)。自動は、Nintendo 表記のコントローラーには Nintendo を、それ以外には Xbox "
@@ -8700,6 +8405,32 @@ static const char *const text_ja[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_OVERRIDES_DATA] = "ゲームデータの変更のうち %u バイトが、リストでより下にある %s のものを置き換えます。",
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "コードパッチ箇所のうち %u 個は、リストでより上にある %s のものが優先されます。",
     [UI_MENU_MODS_OVERRIDES_CODE] = "%u 個のコードパッチ箇所で、リストでより下にある %s より優先されます。",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "準備中",
+    [UI_LW_STAGE_GPU] = "グラフィックスを起動中",
+    [UI_LW_STAGE_FILES] = "ゲームファイルを準備中",
+    [UI_LW_STAGE_SHADERS] = "シェーダーを読み込み中",
+    [UI_LW_STAGE_PIPELINES] = "パイプラインを作成中",
+    [UI_LW_STAGE_GAME] = "ゲームを起動中",
+    [UI_LW_FAILED] = "ゲームが停止しました",
+    [UI_LW_FAILED_HINT] = "理由は下のログに書かれています。バグ報告用にコピーしてから、このウィンドウを閉じてください。",
+    [UI_LW_VERSION] = "v%s · ゲーム %s",
+    [UI_LW_COUNT] = "%s / %s",
+    [UI_LW_LEFT_ITEMS] = "残り %s",
+    [UI_LW_LEFT_SEC] = "残り約 %d 秒",
+    [UI_LW_LEFT_MIN] = "残り約 %d 分",
+    [UI_LW_LEFT_FEW] = "残り数秒",
+    [UI_LW_ALSO] = "ほかに: %s",
+    [UI_LW_GAME_SEC] = "約 %d 秒でゲームが始まります",
+    [UI_LW_GAME_MIN] = "約 %d 分でゲームが始まります",
+    [UI_LW_GAME_SOON] = "まもなくゲームが始まります",
+    [UI_LW_ELAPSED] = "経過 %d:%02d",
+    [UI_LW_DETAILS] = "詳細",
+    [UI_LW_HIDE] = "詳細を隠す",
+    [UI_LW_COPY] = "ログをコピー",
+    [UI_LW_COPIED] = "コピーしました",
+    [UI_LW_CLOSE] = "閉じてゲームを終了",
+    [UI_LW_THOUSANDS] = ",",
 };
 
 // Korean
@@ -8981,47 +8712,6 @@ static const char *const text_ko[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "값을 낮추면 약한 진동이 강해집니다.",
     [UI_MENU_RUMBLE_TRIGGERS] = "트리거 진동 (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Xbox 컨트롤러의 트리거도 진동시킵니다.",
-    [UI_MENU_GROUP_HD_SWITCH] = "Switch 컨트롤러 (Switch 1 & 2)",
-    [UI_MENU_HD_RUMBLE] = "HD 진동",
-    [UI_MENU_HD_RUMBLE_DESC] = "Switch Pro 컨트롤러, Switch 2 Pro 컨트롤러(USB), Joy-Con에서 네이티브 HD 진동을 사용합니다. 끄기: 일반 컨트롤러 진동.",
-    [UI_MENU_HD_BT_SPEED] = "Bluetooth 전송 속도",
-    [UI_MENU_HD_BT_SPEED_DESC] = "Bluetooth에서 HD 진동을 보내는 속도입니다. 빠름은 유선에 가장 가깝습니다. 신호가 끊기면 균형 또는 안정을 선택하세요.",
-    [UI_MENU_HD_BT_STABLE] = "안정", [UI_MENU_HD_BT_BALANCED] = "균형", [UI_MENU_HD_BT_FAST] = "빠름",
-    [UI_MENU_HD_CRISP] = "선명한 진동 (유선)",
-    [UI_MENU_HD_CRISP_DESC] = "USB 연결 시 짧은 충격과 음표를 더 또렷하게 표현합니다.",
-    [UI_MENU_HD_BT_CRISP] = "선명한 진동 (Bluetooth)",
-    [UI_MENU_HD_BT_CRISP_DESC] = "Bluetooth 연결 시 짧은 충격과 음표를 더 또렷하게 표현합니다.",
-    [UI_MENU_GROUP_HD_DUALSENSE] = "DualSense",
-    [UI_MENU_DS_HAPTICS] = "DualSense 햅틱 피드백",
-    [UI_MENU_DS_HAPTICS_DESC] = "PS5 DualSense 컨트롤러용 HD 진동입니다. HD 햅틱(기본값)은 USB와 Bluetooth에서 컨트롤러 스피커 디테일을 함께 사용합니다. 표준은 그립 햅틱만 사용합니다. 끄기: 일반 진동.",
-    [UI_MENU_DS_HAPTICS_STANDARD] = "표준",
-    [UI_MENU_DS_HAPTICS_HD] = "HD 햅틱",
-    [UI_MENU_DS_VOLUME] = "햅틱 볼륨",
-    [UI_MENU_DS_VOLUME_DESC] = "DualSense 햅틱 피드백의 세기 (10 % ~ 100 %).",
-    [UI_MENU_DS_CRISP] = "선명한 진동 (유선)",
-    [UI_MENU_DS_CRISP_DESC] = "USB 연결 시 짧은 충격과 음표를 더 또렷하게 표현합니다.",
-    [UI_MENU_DS_BT_CRISP] = "선명한 진동 (Bluetooth)",
-    [UI_MENU_DS_BT_CRISP_DESC] = "Bluetooth 연결 시 짧은 충격을 더 또렷하게 표현합니다(부드러운 무선 진동을 위해 기본값은 꺼짐).",
-    [UI_MENU_DS_TRIGGERS] = "적응형 트리거",
-    [UI_MENU_DS_TRIGGERS_DESC] = "활 당기기와 발사, 능력, 방패 막기 등 게임 동작에 맞춰 트리거 저항이 동적으로 변합니다. 낮음, 보통(기본값), 높음 또는 끄기 중 선택하세요.",
-    [UI_MENU_DS_TRIGGERS_LOW] = "낮음",
-    [UI_MENU_DS_TRIGGERS_MEDIUM] = "보통",
-    [UI_MENU_DS_TRIGGERS_HIGH] = "높음",
-    [UI_MENU_DS_TRIGGER_VIBRATION] = "트리거 진동",
-    [UI_MENU_DS_TRIGGER_VIBRATION_DESC] = "충격과 폭발 시 L2와 R2에 반응형 진동 펄스를 더합니다. 적응형 트리거 저항과 함께 작동합니다.",
-    [UI_MENU_GROUP_HD_XBOX] = "Xbox 컨트롤러 (Xbox One & Series X|S)",
-    [UI_MENU_XBOX_RUMBLE] = "Xbox One Rumble",
-    [UI_MENU_XBOX_RUMBLE_DESC] = "Switch HD 진동을 Xbox One 또는 Series X|S 컨트롤러의 4개 모터로 변환합니다. 끄기: 일반 진동.",
-    [UI_MENU_XBOX_TRIGGERS] = "트리거 진동 (4개 모터 전체)",
-    [UI_MENU_XBOX_TRIGGERS_DESC] = "Xbox One Rumble이 켜져 있을 때 충격 순간에 트리거 진동을 추가합니다.",
-    [UI_MENU_GROUP_HD_STEAM] = "Steam Controller (2026)",
-    [UI_MENU_STEAM_RUMBLE] = "Steam Controller HD 진동",
-    [UI_MENU_STEAM_RUMBLE_DESC] = "Steam Controller (2026) 그립에 HD 진동을 사용합니다(Steam Input 끄기 필요). 끄기: 일반 진동.",
-    [UI_MENU_STEAM_VOLUME] = "햅틱 볼륨",
-    [UI_MENU_STEAM_VOLUME_DESC] = "Steam Controller (2026) 햅틱 세기 (10 % ~ 100 %).",
-    [UI_MENU_STEAM_CRISP] = "선명한 진동",
-    [UI_MENU_STEAM_CRISP_DESC] = "Steam Controller (2026)에서 짧은 충격과 음표를 더 또렷하게 표현합니다.",
-    [UI_MENU_HD_LINK_WIRELESS] = "무선",
     [UI_MENU_PAD_LAYOUT] = "버튼 배치",
     [UI_MENU_PAD_LAYOUT_DESC] = "어느 버튼을 A로 할지입니다. Nintendo: Switch처럼 오른쪽 버튼. Xbox: Xbox 컨트롤러 표기대로 아래 버튼(PlayStation "
                                 "컨트롤러에서는 ×). 자동은 Nintendo 표기 컨트롤러에는 Nintendo를, 그 외에는 Xbox를 고릅니다. 게임의 버튼 표시에 어느 컨트롤러를 "
@@ -9497,6 +9187,32 @@ static const char *const text_ko[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_OVERRIDES_DATA] = "게임 데이터 변경 %u바이트가 목록에서 더 아래에 있는 %s의 변경을 대체합니다.",
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "코드 패치 위치 %u곳은 목록에서 더 위에 있는 %s의 패치가 우선합니다.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "코드 패치 위치 %u곳에서 목록에서 더 아래에 있는 %s의 패치보다 우선합니다.",
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "준비 중",
+    [UI_LW_STAGE_GPU] = "그래픽 시작 중",
+    [UI_LW_STAGE_FILES] = "게임 파일 준비 중",
+    [UI_LW_STAGE_SHADERS] = "셰이더 불러오는 중",
+    [UI_LW_STAGE_PIPELINES] = "파이프라인 만드는 중",
+    [UI_LW_STAGE_GAME] = "게임 시작 중",
+    [UI_LW_FAILED] = "게임이 멈췄습니다",
+    [UI_LW_FAILED_HINT] = "아래 로그에 이유가 나와 있습니다. 버그 보고용으로 복사한 뒤 이 창을 닫으세요.",
+    [UI_LW_VERSION] = "v%s · 게임 %s",
+    [UI_LW_COUNT] = "%s / %s",
+    [UI_LW_LEFT_ITEMS] = "%s 남음",
+    [UI_LW_LEFT_SEC] = "약 %d초 남음",
+    [UI_LW_LEFT_MIN] = "약 %d분 남음",
+    [UI_LW_LEFT_FEW] = "몇 초 남음",
+    [UI_LW_ALSO] = "그 밖에: %s",
+    [UI_LW_GAME_SEC] = "약 %d초 후 게임이 시작됩니다",
+    [UI_LW_GAME_MIN] = "약 %d분 후 게임이 시작됩니다",
+    [UI_LW_GAME_SOON] = "곧 게임이 시작됩니다",
+    [UI_LW_ELAPSED] = "경과 %d:%02d",
+    [UI_LW_DETAILS] = "자세히",
+    [UI_LW_HIDE] = "자세히 숨기기",
+    [UI_LW_COPY] = "로그 복사",
+    [UI_LW_COPIED] = "복사됨",
+    [UI_LW_CLOSE] = "닫고 게임 종료",
+    [UI_LW_THOUSANDS] = ",",
 };
 
 // Vietnamese: the software keyboard and the whole menu, so the menu and the overlay read Vietnamese when the menu
@@ -9763,54 +9479,6 @@ static const char *const text_vi[UI_TEXT_COUNT] = {
     [UI_MENU_RUMBLE_CURVE_DESC] = "Giá trị thấp hơn làm rung yếu mạnh lên.",
     [UI_MENU_RUMBLE_TRIGGERS] = "Rung cò (Xbox)",
     [UI_MENU_RUMBLE_TRIGGERS_DESC] = "Rung cả các cò của tay cầm Xbox.",
-    [UI_MENU_GROUP_HD_SWITCH] = "Tay cầm Switch (Switch 1 & 2)",
-    [UI_MENU_HD_RUMBLE] = "Rung HD",
-    [UI_MENU_HD_RUMBLE_DESC] = "Dùng rung HD gốc trên Switch Pro Controller, Switch 2 Pro Controller (USB) và Joy-Con. "
-                               "Tắt: rung tay cầm tiêu chuẩn.",
-    [UI_MENU_HD_BT_SPEED] = "Tốc độ gửi Bluetooth",
-    [UI_MENU_HD_BT_SPEED_DESC] = "Tốc độ cập nhật rung HD qua Bluetooth. Nhanh cho cảm giác gần với dây cáp nhất. "
-                                 "Chọn Cân bằng hoặc Ổn định nếu Bluetooth bị rớt tín hiệu.",
-    [UI_MENU_HD_BT_STABLE] = "Ổn định", [UI_MENU_HD_BT_BALANCED] = "Cân bằng", [UI_MENU_HD_BT_FAST] = "Nhanh",
-    [UI_MENU_HD_CRISP] = "Nốt rõ nét (Cáp)",
-    [UI_MENU_HD_CRISP_DESC] = "Giúp các va chạm ngắn và nốt nhạc sắc nét hơn qua USB.",
-    [UI_MENU_HD_BT_CRISP] = "Nốt rõ nét (Bluetooth)",
-    [UI_MENU_HD_BT_CRISP_DESC] = "Giúp các va chạm ngắn và nốt nhạc sắc nét hơn qua Bluetooth.",
-    [UI_MENU_GROUP_HD_DUALSENSE] = "DualSense",
-    [UI_MENU_DS_HAPTICS] = "Phản hồi xúc giác DualSense",
-    [UI_MENU_DS_HAPTICS_DESC] = "Rung HD cho tay cầm PS5 DualSense. HD Haptics (mặc định) thêm chi tiết qua loa tay cầm "
-                                "trên cả USB và Bluetooth. Tiêu chuẩn chỉ dùng rung tay nắm. Tắt: rung tiêu chuẩn.",
-    [UI_MENU_DS_HAPTICS_STANDARD] = "Tiêu chuẩn",
-    [UI_MENU_DS_HAPTICS_HD] = "HD Haptics",
-    [UI_MENU_DS_VOLUME] = "Âm lượng xúc giác",
-    [UI_MENU_DS_VOLUME_DESC] = "Độ mạnh phản hồi xúc giác DualSense (10 % đến 100 %).",
-    [UI_MENU_DS_CRISP] = "Nốt rõ nét (Cáp)",
-    [UI_MENU_DS_CRISP_DESC] = "Giúp các va chạm ngắn và nốt nhạc sắc nét hơn qua USB.",
-    [UI_MENU_DS_BT_CRISP] = "Nốt rõ nét (Bluetooth)",
-    [UI_MENU_DS_BT_CRISP_DESC] = "Giúp các va chạm ngắn sắc nét hơn qua Bluetooth (mặc định tắt để rung mượt hơn).",
-    [UI_MENU_DS_TRIGGERS] = "Cò thích ứng",
-    [UI_MENU_DS_TRIGGERS_DESC] = "Lực cản cò thay đổi linh hoạt theo hành động trong game như giương và bắn cung, năng lực và đỡ khiên. "
-                                 "Chọn Thấp, Trung bình (mặc định), Cao hoặc Tắt.",
-    [UI_MENU_DS_TRIGGERS_LOW] = "Thấp",
-    [UI_MENU_DS_TRIGGERS_MEDIUM] = "Trung bình",
-    [UI_MENU_DS_TRIGGERS_HIGH] = "Cao",
-    [UI_MENU_DS_TRIGGER_VIBRATION] = "Rung cò",
-    [UI_MENU_DS_TRIGGER_VIBRATION_DESC] = "Thêm nhịp rung phản hồi lên L2 và R2 khi va chạm và nổ. "
-                                         "Hoạt động cùng lúc với lực cản cò thích ứng.",
-    [UI_MENU_GROUP_HD_XBOX] = "Tay cầm Xbox (Xbox One & Series X|S)",
-    [UI_MENU_XBOX_RUMBLE] = "Xbox One Rumble",
-    [UI_MENU_XBOX_RUMBLE_DESC] = "Chuyển đổi rung HD của Switch sang cả bốn mô-tơ trên tay cầm Xbox One hoặc Series X|S. "
-                                 "Tắt: rung tiêu chuẩn.",
-    [UI_MENU_XBOX_TRIGGERS] = "Rung cò (cả 4 mô-tơ)",
-    [UI_MENU_XBOX_TRIGGERS_DESC] = "Thêm nhịp rung ở cò khi va chạm lúc bật Xbox One Rumble.",
-    [UI_MENU_GROUP_HD_STEAM] = "Steam Controller (2026)",
-    [UI_MENU_STEAM_RUMBLE] = "Steam Controller HD Rumble",
-    [UI_MENU_STEAM_RUMBLE_DESC] = "Rung HD ở tay nắm Steam Controller (2026) (cần tắt Steam Input). "
-                                  "Tắt: rung tiêu chuẩn.",
-    [UI_MENU_STEAM_VOLUME] = "Âm lượng xúc giác",
-    [UI_MENU_STEAM_VOLUME_DESC] = "Độ mạnh xúc giác của Steam Controller (2026) (10 % đến 100 %).",
-    [UI_MENU_STEAM_CRISP] = "Nốt rõ nét",
-    [UI_MENU_STEAM_CRISP_DESC] = "Giúp các va chạm ngắn và nốt nhạc sắc nét hơn trên Steam Controller (2026).",
-    [UI_MENU_HD_LINK_WIRELESS] = "Không dây",
     [UI_MENU_PAD_LAYOUT] = "Bố cục nút",
     [UI_MENU_PAD_LAYOUT_DESC] = "Nút nào là A. Nintendo: nút bên phải, như trên Switch. Xbox: nút phía dưới, như ghi trên tay "
                                 "cầm Xbox (dấu X trên tay cầm PlayStation). Tự động chọn Nintendo cho tay cầm có nhãn "
@@ -10177,6 +9845,33 @@ static const char *const text_vi[UI_TEXT_COUNT] = {
     [UI_MENU_MODS_OVERRIDES_DATA] = "%u byte thay đổi dữ liệu game của nó thay của %s, mod thấp hơn trong danh sách.",
     [UI_MENU_MODS_CODE_OVERRIDDEN] = "%u vị trí vá mã của nó bị %s ghi đè, mod cao hơn trong danh sách.",
     [UI_MENU_MODS_OVERRIDES_CODE] = "Nó ghi đè %u vị trí vá mã của %s, mod thấp hơn trong danh sách.",
+    HD_RUMBLE_EN_TEXTS,
+    // The loading window (loadwin_win.c)
+    [UI_LW_STAGE_START] = "Đang chuẩn bị",
+    [UI_LW_STAGE_GPU] = "Đang khởi động đồ họa",
+    [UI_LW_STAGE_FILES] = "Đang chuẩn bị tệp game",
+    [UI_LW_STAGE_SHADERS] = "Đang tải shader",
+    [UI_LW_STAGE_PIPELINES] = "Đang tạo pipeline",
+    [UI_LW_STAGE_GAME] = "Đang khởi động game",
+    [UI_LW_FAILED] = "Game đã dừng",
+    [UI_LW_FAILED_HINT] = "Nhật ký bên dưới cho biết lý do. Hãy sao chép nó để báo lỗi, rồi đóng cửa sổ này.",
+    [UI_LW_VERSION] = "v%s · game %s",
+    [UI_LW_COUNT] = "%s / %s",
+    [UI_LW_LEFT_ITEMS] = "còn %s",
+    [UI_LW_LEFT_SEC] = "còn khoảng %d giây",
+    [UI_LW_LEFT_MIN] = "còn khoảng %d phút",
+    [UI_LW_LEFT_FEW] = "còn vài giây",
+    [UI_LW_ALSO] = "Ngoài ra: %s",
+    [UI_LW_GAME_SEC] = "Game bắt đầu sau khoảng %d giây",
+    [UI_LW_GAME_MIN] = "Game bắt đầu sau khoảng %d phút",
+    [UI_LW_GAME_SOON] = "Game sắp bắt đầu",
+    [UI_LW_ELAPSED] = "Đã trôi qua %d:%02d",
+    [UI_LW_DETAILS] = "Chi tiết",
+    [UI_LW_HIDE] = "Ẩn chi tiết",
+    [UI_LW_COPY] = "Sao chép nhật ký",
+    [UI_LW_COPIED] = "Đã sao chép",
+    [UI_LW_CLOSE] = "Đóng và thoát game",
+    [UI_LW_THOUSANDS] = ".",
 };
 
 #define SWKBD_ONLY(name, ...) static const char *const name[UI_TEXT_COUNT] = {SWKBD(__VA_ARGS__)}
@@ -10263,7 +9958,7 @@ static const char *resolve_menu_lang(void) {
     return "en";
 }
 
-const char *menu_text(UiTextId id) {
+const char *menu_text_lang(void) {
     static _Atomic(const char *) lang = "en";
     static _Atomic unsigned seen = ~0u;
     unsigned v = cfg_version();
@@ -10271,5 +9966,7 @@ const char *menu_text(UiTextId id) {
         atomic_store_explicit(&lang, resolve_menu_lang(), memory_order_relaxed);
         atomic_store_explicit(&seen, v, memory_order_relaxed);
     }
-    return ui_text_in(atomic_load_explicit(&lang, memory_order_relaxed), id);
+    return atomic_load_explicit(&lang, memory_order_relaxed);
 }
+
+const char *menu_text(UiTextId id) { return ui_text_in(menu_text_lang(), id); }

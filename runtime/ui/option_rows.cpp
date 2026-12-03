@@ -232,6 +232,14 @@ int opt_text_row(const char *id, const char *label, const char *value, const cha
     return row_text(id, label, desc, v, movable);
 }
 
+int opt_value_row(const char *id, const char *label, const char *value, const char *note, const char *desc,
+                  bool arrows, bool is_default, bool *held_out) {
+    RowView v = {value ? value : "", is_default, arrows, note};
+    int step = row_text(id, label, desc ? desc : "", v, false);
+    if (held_out) *held_out = g_held;
+    return step;
+}
+
 // ---- writing a setting: at once in memory (live settings follow), to totk.ini a moment later (opt_save_tick)
 static uint64_t g_save_at;   // plat_now_ns deadline of the pending write; 0 none
 static bool g_save_logged;
@@ -260,11 +268,11 @@ int opt_save_tick(int force) {
 
 // ---- rows
 
-bool opt_toggle(const char *key, UiTextId label, UiTextId desc, bool inverted, const char *note) {
+bool opt_toggle(const char *key, UiTextId label, UiTextId desc, bool inverted) {
     const CfgMeta *m = cfg_meta(key);
     bool set = cfg_bool(key) != 0, def = m && strcmp(m->def, "0") != 0;
     bool on = set != inverted;   // what the row shows
-    RowView v = {menu_text(on ? UI_MENU_ON : UI_MENU_OFF), set == def, false, note};
+    RowView v = {menu_text(on ? UI_MENU_ON : UI_MENU_OFF), set == def, false, NULL};
     if (!row(key, label, desc, v)) return false;   // any step flips it
     apply(key, set ? "0" : "1");
     return true;

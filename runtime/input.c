@@ -6,6 +6,7 @@
 // The gamepad also rumbles (input_rumble) and, when it has a gyro and an accelerometer, feeds the six-axis sensor from a
 // thread of its own (input_motion_start). Every SDL call on the gamepad is made under `lock`, except the rumble writes (rumble_main).
 #include <math.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -13,6 +14,7 @@
 #include <SDL3/SDL.h>
 
 #include "cfg.h"
+#include "audren.h"
 #include "host.h"
 #include "input.h"
 #include "input_map.h"
@@ -22,19 +24,12 @@
 #include "vk.h"
 #include "platform/platform.h"
 #include "gameplay_tweaks.h"
-#include "renhdrum.h"
+#ifdef _WIN32
+#include "renhdrum_recomp_bridge.h"
+#include "totk_trigger.h"
+#endif
 
-enum {
-    STICK_MAX = 32767,
-    STICK_DIR = 16384,
-    TRIGGER_ON = 16384,
-    BOW_ZR_PRESS_ON = 22938,        // ~0.70 analog travel: raised ZR actuation threshold while bow is active
-    BOW_ZR_RELEASE_ON = 18022,      // ~0.55 analog travel: hysteresis release threshold while bow is active
-    ZL_GUARD_PRESS_ON = 14745,      // ~0.45 analog travel: Link enters guard AFTER HEAVY_LOAD resistance is active
-    ZL_GUARD_RELEASE_ON = 4915,     // ~0.15 analog travel: wide Schmitt hysteresis holds in-game guard steady
-    ZL_GUARD_IMPACT_HOLD_ON = 1310, // ~0.04 analog travel: prevents impact/pulse bounce from dropping B_ZL
-    RESCAN_MS = 1000,
-};
+enum { STICK_MAX = 32767, STICK_DIR = 16384, TRIGGER_ON = 16384, RESCAN_MS = 1000 };
 
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static int state;                    // 0 not started, 1 running, -1 disabled or SDL failed
@@ -115,6 +110,8 @@ static void script_load(void) {
     int cap = 0, ln = 0;
     while (fgets(line, sizeof line, f)) {
         ln++;
+        // Editors may save the script as UTF-8 with a BOM; it is not part of the first event's time.
+        if (ln == 1 && !strncmp(line, "\xef\xbb\xbf", 3)) memmove(line, line + 3, strlen(line + 3) + 1);
         char *h = strchr(line, '#');
         if (h) *h = 0;
         char name[32];
@@ -233,13 +230,22 @@ static void rec_flush_all(void) {
     fflush(rec);
 }
 
+// Normal shutdown uses plat_exit, which bypasses atexit. Close under the poll lock so late input cannot add tails.
+void input_record_save(void) {
+    plat_mutex_lock(&lock);
+    rec_flush_all();
+    if (rec) fclose(rec), rec = NULL;
+    rec_state = -1;
+    plat_mutex_unlock(&lock);
+}
+
 static void rec_apply(uint64_t b, const int32_t sl[2], const int32_t sr[2]) {
     if (!rec_state) {
         const char *path = cfg_get("TOTK_INPUT_RECORD");   // no default: not recording when unset
         rec = path && *path ? fopen(path, "w") : NULL;
         rec_state = rec ? 1 : -1;
         if (path && *path && !rec) rt_log("input: cannot open TOTK_INPUT_RECORD %s", path);
-        if (rec) { fprintf(rec, "# Recorded input (TOTK_INPUT_RECORD); frame = 60 Hz ticks of game time, @ms = world clock.\n"); atexit(rec_flush_all);
+        if (rec) { fprintf(rec, "# Recorded input (TOTK_INPUT_RECORD); frame = 60 Hz ticks of game time, @ms = world clock.\n"); atexit(input_record_save);
                    rt_log("input: recording to %s", path); }
     }
     if (rec_state != 1) return;
@@ -515,2424 +521,6 @@ static int steam_virtual(SDL_Gamepad *g) {
     return v == 0x28de && p == 0x11ff;
 }
 
-// ---- RenHDrum 0.6.0 dynamic runtime integration (Switch 1 & 2, DualSense HD Haptics & triggers, Xbox, Steam 2026)
-enum {
-    DS_TRIG_OFF = 0,
-    DS_TRIG_LOW = 1,
-    DS_TRIG_MEDIUM = 2,
-    DS_TRIG_HIGH = 3,
-    DS_EFFECT_BYTES = 11,
-    DS_MODE_OFF_BYTE = 0x05,
-};
-static const uint8_t DS_OFF_EFFECT11[DS_EFFECT_BYTES] = {DS_MODE_OFF_BYTE};
-
-typedef uint32_t (*pfn_renhdrum_version)(void);
-typedef int32_t (*pfn_renhdrum_settings_default)(RenHdcSettings *);
-typedef int32_t (*pfn_renhdrum_settings_resolve_pure)(const RenHdcConfig *, RenHdcSettings *);
-typedef RenHdcEngine *(*pfn_renhdrum_engine_create)(bool, bool);
-typedef void (*pfn_renhdrum_engine_destroy)(RenHdcEngine *);
-typedef int32_t (*pfn_renhdrum_engine_apply_settings)(RenHdcEngine *, const RenHdcSettings *);
-typedef int32_t (*pfn_renhdrum_engine_push_sample)(RenHdcEngine *, int64_t, float, float, float, float, float, float, float, float);
-typedef int32_t (*pfn_renhdrum_engine_push_half_sample)(RenHdcEngine *, int64_t, bool, float, float, float, float);
-typedef int32_t (*pfn_renhdrum_engine_tick)(RenHdcEngine *, int64_t, uint8_t *);
-typedef RenHdcPro2 *(*pfn_renhdrum_pro2_create)(uint16_t);
-typedef void (*pfn_renhdrum_pro2_destroy)(RenHdcPro2 *);
-typedef int32_t (*pfn_renhdrum_pro2_push_half_sample)(RenHdcPro2 *, int64_t, bool, float, float, float, float);
-typedef int32_t (*pfn_renhdrum_pro2_build_report)(RenHdcPro2 *, int64_t, uint8_t *);
-typedef int32_t (*pfn_renhdrum_pro2_silent_report)(RenHdcPro2 *, uint8_t *);
-typedef RenHdcDualSenseDsp *(*pfn_renhdrum_dualsense_dsp_create)(int32_t, bool);
-typedef void (*pfn_renhdrum_dualsense_dsp_destroy)(RenHdcDualSenseDsp *);
-typedef int32_t (*pfn_renhdrum_dualsense_dsp_set_target)(RenHdcDualSenseDsp *, float, float, float, float, float, float, float, float);
-typedef int32_t (*pfn_renhdrum_dualsense_dsp_set_half_target)(RenHdcDualSenseDsp *, bool, float, float, float, float);
-typedef int32_t (*pfn_renhdrum_dualsense_dsp_set_speaker)(RenHdcDualSenseDsp *, int32_t);
-typedef int32_t (*pfn_renhdrum_dualsense_dsp_fill_f32)(RenHdcDualSenseDsp *, float *, size_t);
-typedef int32_t (*pfn_renhdrum_dualsense_dsp_build_bt_report)(RenHdcDualSenseDsp *, uint8_t, uint8_t *);
-typedef int32_t (*pfn_renhdrum_dualsense_dsp_build_bt36_report)(RenHdcDualSenseDsp *, const uint8_t *, uint8_t, uint8_t *);
-typedef int32_t (*pfn_renhdrum_hd_haptics_speaker_block)(int32_t, uint8_t *);
-typedef int32_t (*pfn_renhdrum_hd_haptics_trigger_block)(int32_t, const uint8_t *, uint8_t *);
-typedef RenHdcTriTrigger *(*pfn_renhdrum_tri_trigger_create)(void);
-typedef void (*pfn_renhdrum_tri_trigger_destroy)(RenHdcTriTrigger *);
-typedef int32_t (*pfn_renhdrum_tri_trigger_update)(RenHdcTriTrigger *, uint32_t, uint8_t, float, float, float, float, bool, uint8_t *);
-typedef void (*pfn_renhdrum_tri_trigger_note_action)(RenHdcTriTrigger *, uint32_t);
-typedef RenHdcTriggerPreset *(*pfn_renhdrum_trigger_preset_create)(void);
-typedef void (*pfn_renhdrum_trigger_preset_destroy)(RenHdcTriggerPreset *);
-typedef void (*pfn_renhdrum_trigger_preset_set)(RenHdcTriggerPreset *, uint8_t, float, uint32_t);
-typedef int32_t (*pfn_renhdrum_trigger_preset_tick)(RenHdcTriggerPreset *, uint32_t, uint8_t *);
-typedef RenHdcXboxRumble *(*pfn_renhdrum_xbox_rumble_create)(bool);
-typedef void (*pfn_renhdrum_xbox_rumble_destroy)(RenHdcXboxRumble *);
-typedef int32_t (*pfn_renhdrum_xbox_rumble_push_half_sample)(RenHdcXboxRumble *, int64_t, bool, float, float, float, float);
-typedef int32_t (*pfn_renhdrum_xbox_rumble_tick)(RenHdcXboxRumble *, int64_t, uint16_t *);
-typedef int32_t (*pfn_renhdrum_xbox_rumble_resend)(RenHdcXboxRumble *);
-typedef void (*pfn_renhdrum_set_nx2_mode)(int32_t);
-typedef RenHdcDualSenseDsp *(*pfn_renhdrum_valve_grip_dsp_create)(int32_t, bool);
-typedef RenHdcDualSenseDsp *(*pfn_renhdrum_valve_grip_dsp_create_ex)(int32_t, bool, bool);
-typedef int32_t (*pfn_renhdrum_valve_grip_build_report)(RenHdcDualSenseDsp *, uint8_t, uint8_t *);
-typedef int32_t (*pfn_renhdrum_valve_grip_mode_tick)(RenHdcDualSenseDsp *, uint8_t, uint64_t, bool, uint8_t *);
-typedef int32_t (*pfn_renhdrum_valve_grip_mode_off)(uint8_t, uint8_t *);
-typedef int32_t (*pfn_renhdrum_device_classify)(uint16_t, uint16_t, RenHdcDeviceInfo *);
-typedef const char *(*pfn_renhdrum_claim_status_text)(int32_t);
-
-typedef struct {
-    pfn_renhdrum_version version;
-    pfn_renhdrum_settings_default settings_default;
-    pfn_renhdrum_settings_resolve_pure settings_resolve_pure;
-    pfn_renhdrum_engine_create engine_create;
-    pfn_renhdrum_engine_destroy engine_destroy;
-    pfn_renhdrum_engine_apply_settings engine_apply_settings;
-    pfn_renhdrum_engine_push_sample engine_push_sample;
-    pfn_renhdrum_engine_push_half_sample engine_push_half_sample;
-    pfn_renhdrum_engine_tick engine_tick;
-    pfn_renhdrum_pro2_create pro2_create;
-    pfn_renhdrum_pro2_destroy pro2_destroy;
-    pfn_renhdrum_pro2_push_half_sample pro2_push_half_sample;
-    pfn_renhdrum_pro2_build_report pro2_build_report;
-    pfn_renhdrum_pro2_silent_report pro2_silent_report;
-    pfn_renhdrum_dualsense_dsp_create dualsense_dsp_create;
-    pfn_renhdrum_dualsense_dsp_destroy dualsense_dsp_destroy;
-    pfn_renhdrum_dualsense_dsp_set_target dualsense_dsp_set_target;
-    pfn_renhdrum_dualsense_dsp_set_half_target dualsense_dsp_set_half_target;
-    pfn_renhdrum_dualsense_dsp_set_speaker dualsense_dsp_set_speaker;
-    pfn_renhdrum_dualsense_dsp_fill_f32 dualsense_dsp_fill_f32;
-    pfn_renhdrum_dualsense_dsp_build_bt_report dualsense_dsp_build_bt_report;
-    pfn_renhdrum_dualsense_dsp_build_bt36_report dualsense_dsp_build_bt36_report;
-    pfn_renhdrum_hd_haptics_speaker_block hd_haptics_speaker_block;
-    pfn_renhdrum_hd_haptics_trigger_block hd_haptics_trigger_block;
-    pfn_renhdrum_tri_trigger_create tri_trigger_create;
-    pfn_renhdrum_tri_trigger_destroy tri_trigger_destroy;
-    pfn_renhdrum_tri_trigger_update tri_trigger_update;
-    pfn_renhdrum_tri_trigger_note_action tri_trigger_note_action;
-    pfn_renhdrum_trigger_preset_create trigger_preset_create;
-    pfn_renhdrum_trigger_preset_destroy trigger_preset_destroy;
-    pfn_renhdrum_trigger_preset_set trigger_preset_set;
-    pfn_renhdrum_trigger_preset_tick trigger_preset_tick;
-    pfn_renhdrum_xbox_rumble_create xbox_rumble_create;
-    pfn_renhdrum_xbox_rumble_destroy xbox_rumble_destroy;
-    pfn_renhdrum_xbox_rumble_push_half_sample xbox_rumble_push_half_sample;
-    pfn_renhdrum_xbox_rumble_tick xbox_rumble_tick;
-    pfn_renhdrum_xbox_rumble_resend xbox_rumble_resend;
-    pfn_renhdrum_set_nx2_mode set_nx2_mode;
-    pfn_renhdrum_valve_grip_dsp_create valve_grip_dsp_create;
-    pfn_renhdrum_valve_grip_dsp_create_ex valve_grip_dsp_create_ex;
-    pfn_renhdrum_valve_grip_build_report valve_grip_build_report;
-    pfn_renhdrum_valve_grip_mode_tick valve_grip_mode_tick;
-    pfn_renhdrum_valve_grip_mode_off valve_grip_mode_off;
-    pfn_renhdrum_device_classify device_classify;
-    pfn_renhdrum_claim_status_text claim_status_text;
-} RenHdrumApi;
-
-static RenHdrumApi rh;
-static PlatMutex rh_lock = PLAT_MUTEX_INIT;
-static volatile int32_t rh_state;             // 0 not tried, 1 loaded, -1 unavailable
-static PlatMutex dsp_lock = PLAT_MUTEX_INIT;  // guards dualsense_dsp and steam_dsp for real-time callbacks
-static int pad_ds5;                           // 1 when the open gamepad is a DualSense / Edge managed by RenHDrum
-static RenHdcDualSenseDsp *dualsense_dsp;     // under dsp_lock (and lock on create/destroy)
-static SDL_AudioStream *ds_audio_stream;      // under lock: 4-channel 48 kHz f32 USB audio stream
-static int ds_init_audio;                     // 1 if we initialized SDL_INIT_AUDIO
-static int ds_is_bt;                          // 1 if DualSense is connected over Bluetooth
-static int ds_speaker_on;                     // 1 while USB HD Haptics speaker block is enabled on the pad
-static int ds_bt_report36;                    // 1 while Bluetooth DualSense uses combined report 0x36 (HD Haptics)
-static uint64_t ds_bt_last_active_ns;         // timestamp of last BT report (0x36 or 0x32) with non-zero signal
-static uint64_t ds_bt_next_ns;                // next scheduled BT report timestamp
-static int ds_audio_tries;                    // USB audio open retry count (max 10)
-static uint64_t ds_audio_last_try_ns;         // timestamp of last USB audio open attempt
-static RenHdcTriTrigger *ds_tri[2];           // under lock: [0] L2, [1] R2 Tier 1 vibration-reactive triggers
-static float ds_tri_sample[2][4];             // latest HD rumble sample (al, fl, ah, fh) for [0] left / [1] right
-static int ds_tri_fresh[2];                   // 1 when ds_tri_sample[s] is new since the last tri_trigger_update
-static uint8_t ds_tri_last[2][DS_EFFECT_BYTES];      // last 11-byte effect from tri_trigger_update
-static int ds_tri_valid[2];                   // 1 when ds_tri_last[s] is an active pulse (!= 0x05)
-static RenHdcTriggerPreset *ds_preset[2];     // under lock: [0] L2, [1] R2 Tier 2 adaptive trigger presets
-static uint8_t ds_preset_last[2][DS_EFFECT_BYTES];   // last non-Off 11-byte effect from trigger_preset_tick
-static int ds_preset_active[2];               // 1 when ds_preset[s] currently holds a non-Off effect
-static uint8_t ds_preset_id_sent[2];          // last preset_id passed to trigger_preset_set
-static int ds_preset_lvl_milli[2];            // last level*1000 passed to trigger_preset_set
-static uint32_t ds_preset_set_ms[2];          // timestamp (ms) of last trigger_preset_set refresh (500 ms TTL)
-static uint32_t ds_pulse_until_ms[2];         // end timestamp (ms) of active IMPACT_PULSE overlay
-enum {
-    DS_PULSE_NONE = 0,
-    DS_PULSE_SHATTER_OFF = 1,   // Bow / shield break shatter kick -> force OFF
-    DS_PULSE_SHIELD_BLOCK = 2,  // ZL shield block kick -> restore HEAVY_LOAD directly
-    DS_PULSE_BOW_FIRE = 3,      // ZR bow release kick -> force OFF for recovery, then restore TENSION
-    DS_PULSE_FUSE_ATTACH = 4,   // Fuse attach confirm snap -> force OFF (or bow TENSION on arrow fuse)
-};
-static uint8_t ds_pulse_kind[2];              // active transient pulse type (DS_PULSE_*)
-enum {
-    VCM_BURST_NONE = 0,
-    VCM_BURST_SHATTER = 1,
-    VCM_BURST_BOW_SHOT = 2,
-    VCM_BURST_SHIELD_IMPACT = 3,
-    VCM_BURST_FUSE_ATTACH = 4,
-};
-static uint8_t pad_trig_down[2];              // hysteresis state of physical [0] L2, [1] R2 triggers
-static uint32_t ds_parry_pulse_cd_ms;         // cooldown (ms) between parry rumble impact pulses
-static uint32_t ds_zl_tri_mute_until_ms;      // mutes ZL reactive trigger vibration during shield draw/hold/sheathe
-static uint32_t ds_zr_tri_mute_until_ms;      // mutes ZR reactive trigger vibration during bow draw & release snap
-static uint32_t ds_bow_fire_cd_ms;            // deduplicates single VCM shot pulse across release + arrow spawn
-static uint32_t ds_bow_recover_until_ms;      // post-shot recovery / arrow-nocking cooldown before next TENSION
-static int ds_zl_guard_latched;               // 1 while pre-engaged constant HEAVY_LOAD is active for ZL shield guard
-static float ds_zl_guard_lvl;                 // constant HEAVY_LOAD level latched for current shield & intensity
-static int32_t ds_zl_guard_hp_max = -1;       // shield_hp_max used for ds_zl_guard_lvl
-static float ds_zl_guard_scale;               // rh_ds_trig_scale used for ds_zl_guard_lvl
-static uint32_t ds_zl_impact_hold_until_ms;   // holds B_ZL & HEAVY_LOAD steady across shield block impact bounce
-static int ds_bow_active;                     // 1 while pre-engaged constant TENSION is active for ZR bow draw
-static float ds_bow_lvl;                      // constant TENSION level latched for current intensity
-static float ds_bow_scale;                    // rh_ds_trig_scale used for ds_bow_lvl
-static int ds_fuse_aim_active;                // 1 while Fuse targeting TWO_STAGE detent is active
-static uint32_t ds_fuse_attach_cd_ms;         // cooldown (ms) between Fuse attach confirmation snaps
-static int ds_was_nonplay;                    // previous dualsense_in_nonplay state
-static float game_hd_sample[2][4] = {{0.0f, 160.0f, 0.0f, 320.0f}, {0.0f, 160.0f, 0.0f, 320.0f}};
-static uint64_t vcm_burst_start_ns;           // timestamp of active VCM burst
-static int vcm_burst_kind;                    // VCM_BURST_*
-static int vcm_burst_side = -1;               // 0 left/shield emphasis, 1 right/bow emphasis, -1 equal
-static int vcm_burst_arrows = 1;              // arrow count (1, 2, 3+) for VCM_BURST_BOW_SHOT
-static int vcm_burst_heavy;                   // 1 = heavy object (boulder/device/weapon), 0 = light material for FUSE_ATTACH
-static uint8_t ds_bt_effect[2][DS_EFFECT_BYTES];     // latest 11-byte effect per side for Bluetooth report 0x36
-static int ds_bt_effect_set[2];               // 1 when ds_bt_effect[s] has been populated for report 0x36
-static int ds_bt_trigger_dirty;               // 1 when a trigger change needs to go out in the next BT 0x36 packet
-static int ds_triggers_touched;               // 1 if we ever sent a DualSense trigger block on this connection
-static SDL_hid_device *ds_hid;                // under lock: second HID handle on BT DualSense for reports 0x36 / 0x32
-static RenHdcEngine *renhdrum_engine;         // under lock: Switch 1 Pro / Joy-Con HD rumble engine
-static int switch_is_bt;                      // 1 if Switch 1 controller is over Bluetooth
-static uint8_t switch_last_pkt[10];           // last non-silent 0x10 packet for 40 ms USB resend on stock SDL3
-static int switch_has_pkt;                    // 1 when switch_last_pkt is non-silent
-static uint64_t switch_last_send_ns;          // timestamp of last 0x10 USB send
-static RenHdcPro2 *pro2_engine;               // under lock: Switch 2 Pro Controller (057E:2069) USB HD Rumble 2 engine
-static uint64_t pro2_last_push_ns;            // timestamp of last non-zero push to pro2_engine (2 s trail window)
-static int pro2_fails;                        // consecutive SDL_SendJoystickEffect failures on Switch 2 Pro
-static RenHdcXboxRumble *xbox_rumble;         // under lock: Xbox One / Series X|S 4-motor rumble converter
-static RenHdcDualSenseDsp *steam_dsp;         // under dsp_lock (and lock on create/destroy): Steam Controller (2026) grips
-static SDL_hid_device *steam_hid;             // under lock: second HID handle for 0x86 / 0x88 grip stream
-static uint8_t steam_format;                  // RENHDRUM_VALVE_GRIP_FORMAT_MULAW_{8K,4K}
-static uint64_t steam_period_ns;              // RENHDRUM_VALVE_GRIP_PERIOD_NS_{8K,4K}
-static uint64_t steam_next_ns;                // next scheduled report 0x88 timestamp
-static uint64_t steam_last_active_ns;         // timestamp of last report 0x88 with non-zero signal
-static int steam_fails;                       // consecutive SDL_hid_write failures on steam_hid
-static int steam_stalled;                     // 1 if the previous grip write stalled or failed
-static int haptics_thread;                    // 0 not started, 1 running
-static volatile int32_t haptics_work;         // 1 while haptics_main has active streaming, triggers, or retries to run
-static int hd_active_side[2];                 // 1 while non-zero HD rumble is playing on [0] left / [1] right
-static uint64_t hd_last_push_ns[2];           // timestamp of last non-zero HD rumble push on [0] left / [1] right
-static volatile int32_t hd_pad_kind;          // HD_PAD_* of the open gamepad (any thread)
-static unsigned rh_cfg_seen = ~0u;
-static int rh_hd_on = 1, rh_bt_level = 3, rh_hd_crisp = 1, rh_hd_bt_crisp = 1;
-static int rh_ds_on = 1, rh_ds_hd_haptics = 1, rh_ds_vol = 100, rh_ds_crisp = 1, rh_ds_bt_crisp = 0;
-static int rh_ds_trig_lvl = DS_TRIG_MEDIUM, rh_ds_trig_vib = 1;
-static float rh_ds_trig_scale = 0.75f;
-static int rh_xbox_on = 1, rh_xbox_trig = 1;
-static int rh_steam_on = 1, rh_steam_vol = 100, rh_steam_crisp = 1;
-
-static void dualsense_bt_tick(uint64_t now_ns);
-static void dsp_push_target(RenHdcDualSenseDsp *dsp, int side, float left_al, float left_fl, float left_ah,
-                            float left_fh, float right_al, float right_fl, float right_ah, float right_fh);
-static void renhdrum_close_pad(SDL_Gamepad *closing_pad);
-static void renhdrum_open_pad(SDL_Gamepad *opened_pad);
-static void renhdrum_sync_cfg(void);
-
-static void haptics_push_samples_locked(uint64_t now_ns, int side, const float l[4], const float r[4]) {
-    if (dualsense_dsp) {
-        dsp_push_target(dualsense_dsp, side, l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]);
-    } else if (pro2_engine && rh.pro2_push_half_sample) {
-        int64_t now_us = (int64_t)(now_ns / 1000u);
-        if (side != 1) rh.pro2_push_half_sample(pro2_engine, now_us, false, l[0], l[1], l[2], l[3]);
-        if (side != 0) rh.pro2_push_half_sample(pro2_engine, now_us, true, r[0], r[1], r[2], r[3]);
-    } else if (steam_dsp && steam_hid) {
-        dsp_push_target(steam_dsp, side, l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]);
-    } else if (renhdrum_engine) {
-        int64_t now_us = (int64_t)(now_ns / 1000u);
-        if (side == 0 && rh.engine_push_half_sample)
-            rh.engine_push_half_sample(renhdrum_engine, now_us, false, l[0], l[1], l[2], l[3]);
-        else if (side == 1 && rh.engine_push_half_sample)
-            rh.engine_push_half_sample(renhdrum_engine, now_us, true, r[0], r[1], r[2], r[3]);
-        else
-            rh.engine_push_sample(renhdrum_engine, now_us, l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]);
-    } else if (xbox_rumble && rh.xbox_rumble_push_half_sample) {
-        int64_t now_us = (int64_t)(now_ns / 1000u);
-        if (side != 1) rh.xbox_rumble_push_half_sample(xbox_rumble, now_us, false, l[0], l[1], l[2], l[3]);
-        if (side != 0) rh.xbox_rumble_push_half_sample(xbox_rumble, now_us, true, r[0], r[1], r[2], r[3]);
-    }
-}
-
-static void haptics_step_burst_locked(uint64_t now_ns) {
-    if (!vcm_burst_kind) return;
-    static const float neutral[4] = {0.0f, 160.0f, 0.0f, 320.0f};
-    float elapsed_ms = (float)(now_ns - vcm_burst_start_ns) / 1e6f;
-
-    if (vcm_burst_kind == VCM_BURST_BOW_SHOT) {
-        int mult = vcm_burst_arrows >= 3 ? 3 : vcm_burst_arrows == 2 ? 2 : 1;
-        float active_ms = mult == 3 ? 85.0f : mult == 2 ? 68.0f : 55.0f;
-        // Silent guard tail absorbs staggered game rumble packets so multishot bows (3x/5x) emit 1 single crisp pulse.
-        float total_ms = mult == 3 ? 140.0f : mult == 2 ? 110.0f : 90.0f;
-        if (elapsed_ms >= total_ms) {
-            vcm_burst_kind = VCM_BURST_NONE;
-            hd_active_side[0] = hd_active_side[1] = 0;
-            memcpy(game_hd_sample[0], neutral, sizeof neutral);
-            memcpy(game_hd_sample[1], neutral, sizeof neutral);
-            haptics_push_samples_locked(now_ns, -1, neutral, neutral);
-            return;
-        }
-        float out[2][4];
-        if (elapsed_ms >= active_ms) {
-            memcpy(out[0], neutral, sizeof neutral);
-            memcpy(out[1], neutral, sizeof neutral);
-        } else {
-            float b_al, b_fl, b_ah, b_fh;
-            if (mult == 1) {
-                // 1x arrow: sharp, light bowstring snap
-                if (elapsed_ms < 18.0f) {
-                    b_al = 0.28f; b_fl = 175.0f;
-                    b_ah = 0.72f; b_fh = 340.0f;
-                } else {
-                    float u = (elapsed_ms - 18.0f) / (active_ms - 18.0f);
-                    b_al = 0.22f * (1.0f - u); b_fl = 160.0f - 20.0f * u;
-                    b_ah = 0.36f * (1.0f - u); b_fh = 290.0f;
-                }
-            } else if (mult == 2) {
-                // 2x Duplex Bow: medium snap with firmer body
-                if (elapsed_ms < 21.0f) {
-                    b_al = 0.56f; b_fl = 148.0f;
-                    b_ah = 0.82f; b_fh = 320.0f;
-                } else {
-                    float u = (elapsed_ms - 21.0f) / (active_ms - 21.0f);
-                    b_al = 0.48f * (1.0f - u); b_fl = 136.0f - 22.0f * u;
-                    b_ah = 0.38f * (1.0f - u); b_fh = 265.0f;
-                }
-            } else {
-                // 3x/5x multishot bow: deeper, heavier simultaneous thump
-                if (elapsed_ms < 24.0f) {
-                    b_al = 0.90f; b_fl = 122.0f;
-                    b_ah = 0.92f; b_fh = 300.0f;
-                } else {
-                    float u = (elapsed_ms - 24.0f) / (active_ms - 24.0f);
-                    b_al = 0.84f * (1.0f - 0.85f * u); b_fl = 116.0f - 24.0f * u;
-                    b_ah = 0.34f * (1.0f - u); b_fh = 240.0f;
-                }
-            }
-            float w[2] = {vcm_burst_side == 1 ? 0.72f : 1.00f, vcm_burst_side == 0 ? 0.72f : 1.00f};
-            for (int s = 0; s < 2; s++) {
-                out[s][0] = b_al * w[s]; out[s][1] = b_fl;
-                out[s][2] = b_ah * w[s]; out[s][3] = b_fh;
-            }
-        }
-        haptics_push_samples_locked(now_ns, -1, out[0], out[1]);
-        if (dualsense_dsp && ds_is_bt && (!ds_bt_last_active_ns || now_ns - ds_bt_last_active_ns >= 2000000000ull)) {
-            ds_bt_next_ns = now_ns;
-            dualsense_bt_tick(now_ns);
-        }
-        return;
-    }
-
-    if (vcm_burst_kind == VCM_BURST_SHIELD_IMPACT) {
-        if (elapsed_ms >= 55.0f) {
-            vcm_burst_kind = VCM_BURST_NONE;
-            const float *l = hd_active_side[0] ? game_hd_sample[0] : neutral;
-            const float *r = hd_active_side[1] ? game_hd_sample[1] : neutral;
-            haptics_push_samples_locked(now_ns, -1, l, r);
-            return;
-        }
-        float b_al, b_fl, b_ah, b_fh;
-        if (elapsed_ms < 18.0f) {
-            b_al = 0.78f; b_fl = 135.0f;
-            b_ah = 0.65f; b_fh = 280.0f;
-        } else {
-            float u = (elapsed_ms - 18.0f) / 37.0f;
-            b_al = 0.60f * (1.0f - u); b_fl = 112.0f;
-            b_ah = 0.25f * (1.0f - u); b_fh = 220.0f;
-        }
-        float w[2] = {vcm_burst_side == 1 ? 0.75f : 1.00f, vcm_burst_side == 0 ? 0.75f : 1.00f};
-        float out[2][4];
-        for (int s = 0; s < 2; s++) {
-            float al = b_al * w[s], ah = b_ah * w[s];
-            const float *g = game_hd_sample[s];
-            if (hd_active_side[s] && g[0] > al) { out[s][0] = g[0]; out[s][1] = g[1]; }
-            else { out[s][0] = al; out[s][1] = b_fl; }
-            if (hd_active_side[s] && g[2] > ah) { out[s][2] = g[2]; out[s][3] = g[3]; }
-            else { out[s][2] = ah; out[s][3] = b_fh; }
-        }
-        haptics_push_samples_locked(now_ns, -1, out[0], out[1]);
-        if (dualsense_dsp && ds_is_bt && (!ds_bt_last_active_ns || now_ns - ds_bt_last_active_ns >= 2000000000ull)) {
-            ds_bt_next_ns = now_ns;
-            dualsense_bt_tick(now_ns);
-        }
-        return;
-    }
-
-    if (vcm_burst_kind == VCM_BURST_FUSE_ATTACH) {
-        float total_ms = vcm_burst_heavy ? 125.0f : 80.0f;
-        if (elapsed_ms >= total_ms) {
-            vcm_burst_kind = VCM_BURST_NONE;
-            const float *l = hd_active_side[0] ? game_hd_sample[0] : neutral;
-            const float *r = hd_active_side[1] ? game_hd_sample[1] : neutral;
-            haptics_push_samples_locked(now_ns, -1, l, r);
-            return;
-        }
-        float b_al, b_fl, b_ah, b_fh;
-        if (vcm_burst_heavy) {
-            // Heavy Zonai Fuse lock-in (boulder, Zonai device, weapon, crate): deep resonant low-end thump.
-            if (elapsed_ms < 28.0f) {
-                b_al = 0.92f; b_fl = 92.0f;
-                b_ah = 0.76f; b_fh = 310.0f;
-            } else {
-                float u = (elapsed_ms - 28.0f) / 97.0f;
-                b_al = 0.85f * (1.0f - 0.88f * u); b_fl = 88.0f - 22.0f * u;
-                b_ah = 0.34f * (1.0f - u); b_fh = 265.0f - 50.0f * u;
-            }
-        } else {
-            // Light Zonai Fuse lock-in (fruit, monster part, material): crisp chime/snap with moderate body.
-            if (elapsed_ms < 20.0f) {
-                b_al = 0.38f; b_fl = 155.0f;
-                b_ah = 0.70f; b_fh = 345.0f;
-            } else {
-                float u = (elapsed_ms - 20.0f) / 60.0f;
-                b_al = 0.30f * (1.0f - u); b_fl = 145.0f - 20.0f * u;
-                b_ah = 0.36f * (1.0f - u); b_fh = 310.0f - 50.0f * u;
-            }
-        }
-        float w[2] = {vcm_burst_side == 1 ? 0.75f : 1.00f, vcm_burst_side == 0 ? 0.75f : 1.00f};
-        float out[2][4];
-        for (int s = 0; s < 2; s++) {
-            float al = b_al * w[s], ah = b_ah * w[s];
-            const float *g = game_hd_sample[s];
-            if (hd_active_side[s] && g[0] > al) { out[s][0] = g[0]; out[s][1] = g[1]; }
-            else { out[s][0] = al; out[s][1] = b_fl; }
-            if (hd_active_side[s] && g[2] > ah) { out[s][2] = g[2]; out[s][3] = g[3]; }
-            else { out[s][2] = ah; out[s][3] = b_fh; }
-        }
-        haptics_push_samples_locked(now_ns, -1, out[0], out[1]);
-        if (dualsense_dsp && ds_is_bt && (!ds_bt_last_active_ns || now_ns - ds_bt_last_active_ns >= 2000000000ull)) {
-            ds_bt_next_ns = now_ns;
-            dualsense_bt_tick(now_ns);
-        }
-        return;
-    }
-
-    if (elapsed_ms >= 115.0f) {
-        vcm_burst_kind = VCM_BURST_NONE;
-        const float *l = hd_active_side[0] ? game_hd_sample[0] : neutral;
-        const float *r = hd_active_side[1] ? game_hd_sample[1] : neutral;
-        haptics_push_samples_locked(now_ns, -1, l, r);
-        return;
-    }
-    float b_al, b_fl, b_ah, b_fh;
-    if (elapsed_ms < 32.0f) {
-        b_al = 0.72f; b_fl = 190.0f;
-        b_ah = 1.00f; b_fh = 380.0f;
-    } else {
-        float u = (elapsed_ms - 32.0f) / 83.0f;
-        if (u > 1.0f) u = 1.0f;
-        b_al = 0.96f * (1.0f - 0.65f * u);
-        b_fl = 104.0f - 24.0f * u;
-        b_ah = 0.24f * (1.0f - u);
-        b_fh = 210.0f;
-    }
-    float w[2] = {vcm_burst_side == 1 ? 0.80f : 1.00f, vcm_burst_side == 0 ? 0.80f : 1.00f};
-    float out[2][4];
-    for (int s = 0; s < 2; s++) {
-        float al = b_al * w[s], ah = b_ah * w[s];
-        const float *g = game_hd_sample[s];
-        if (hd_active_side[s] && g[0] > al) { out[s][0] = g[0]; out[s][1] = g[1]; }
-        else { out[s][0] = al; out[s][1] = b_fl; }
-        if (hd_active_side[s] && g[2] > ah) { out[s][2] = g[2]; out[s][3] = g[3]; }
-        else { out[s][2] = ah; out[s][3] = b_fh; }
-    }
-    haptics_push_samples_locked(now_ns, -1, out[0], out[1]);
-    if (dualsense_dsp && ds_is_bt && (!ds_bt_last_active_ns || now_ns - ds_bt_last_active_ns >= 2000000000ull)) {
-        ds_bt_next_ns = now_ns;
-        dualsense_bt_tick(now_ns);
-    }
-}
-
-static void haptics_start_shatter_burst_locked(int emphasis_side, uint64_t now_ns) {
-    vcm_burst_kind = VCM_BURST_SHATTER;
-    vcm_burst_side = emphasis_side;
-    vcm_burst_start_ns = now_ns;
-    plat_xchg32(&haptics_work, 1);
-    if (dualsense_dsp || pro2_engine || (steam_dsp && steam_hid) || renhdrum_engine || xbox_rumble) {
-        haptics_step_burst_locked(now_ns);
-    } else if (pad) {
-        input_rumble(58000, 65535, 110);
-    }
-}
-
-static void haptics_start_shield_impact_locked(int emphasis_side, uint64_t now_ns) {
-    if (vcm_burst_kind == VCM_BURST_SHATTER || vcm_burst_kind == VCM_BURST_BOW_SHOT) return;
-    vcm_burst_kind = VCM_BURST_SHIELD_IMPACT;
-    vcm_burst_side = emphasis_side;
-    vcm_burst_start_ns = now_ns;
-    plat_xchg32(&haptics_work, 1);
-    if (dualsense_dsp || pro2_engine || (steam_dsp && steam_hid) || renhdrum_engine || xbox_rumble) {
-        haptics_step_burst_locked(now_ns);
-    } else if (pad) {
-        input_rumble(44000, 32000, 55);
-    }
-}
-
-static void haptics_start_bow_shot_locked(int arrows, int emphasis_side, uint64_t now_ns) {
-    if (vcm_burst_kind == VCM_BURST_SHATTER) return;
-    vcm_burst_kind = VCM_BURST_BOW_SHOT;
-    vcm_burst_arrows = arrows >= 3 ? 3 : arrows == 2 ? 2 : 1;
-    vcm_burst_side = emphasis_side;
-    vcm_burst_start_ns = now_ns;
-    plat_xchg32(&haptics_work, 1);
-    if (dualsense_dsp || pro2_engine || (steam_dsp && steam_hid) || renhdrum_engine || xbox_rumble) {
-        haptics_step_burst_locked(now_ns);
-    } else if (pad) {
-        uint16_t low = vcm_burst_arrows >= 3 ? 52000 : vcm_burst_arrows == 2 ? 32000 : 16000;
-        uint16_t high = vcm_burst_arrows >= 3 ? 56000 : vcm_burst_arrows == 2 ? 44000 : 36000;
-        uint32_t dur = vcm_burst_arrows >= 3 ? 75u : 50u;
-        input_rumble(low, high, dur);
-    }
-}
-
-static void haptics_start_fuse_attach_locked(int heavy, int emphasis_side, uint64_t now_ns) {
-    if (vcm_burst_kind == VCM_BURST_SHATTER) return;
-    vcm_burst_kind = VCM_BURST_FUSE_ATTACH;
-    vcm_burst_heavy = heavy != 0;
-    vcm_burst_side = emphasis_side;
-    vcm_burst_start_ns = now_ns;
-    plat_xchg32(&haptics_work, 1);
-    if (dualsense_dsp || pro2_engine || (steam_dsp && steam_hid) || renhdrum_engine || xbox_rumble) {
-        haptics_step_burst_locked(now_ns);
-    } else if (pad) {
-        input_rumble(vcm_burst_heavy ? 54000 : 22000, vcm_burst_heavy ? 38000 : 42000,
-                     vcm_burst_heavy ? 115u : 75u);
-    }
-}
-
-static char *last_path_sep(char *s) {
-    char *f = strrchr(s, '/'), *b = strrchr(s, '\\');
-    return !f ? b : !b ? f : (f > b ? f : b);
-}
-
-static int renhdrum_load(void) {
-    int s = (int)plat_cas32(&rh_state, 0, 0);
-    if (s) return s == 1;
-    plat_mutex_lock(&rh_lock);
-    s = (int)plat_cas32(&rh_state, 0, 0);
-    if (s) {
-        plat_mutex_unlock(&rh_lock);
-        return s == 1;
-    }
-#ifdef _WIN32
-    const char *const libname = "renhdrum.dll";
-#else
-    const char *const libname = "librenhdrum.so";
-#endif
-    char exe_path[PLAT_PATH_MAX];
-    if (!plat_exe_path(exe_path, sizeof exe_path)) {
-        plat_xchg32(&rh_state, -1);
-        plat_mutex_unlock(&rh_lock);
-        return 0;
-    }
-    char *slash = last_path_sep(exe_path);
-    if (!slash) {
-        plat_xchg32(&rh_state, -1);
-        plat_mutex_unlock(&rh_lock);
-        return 0;
-    }
-    *slash = '\0';
-    char candidate[PLAT_PATH_MAX + 64];
-    if (snprintf(candidate, sizeof candidate, "%s/%s", exe_path, libname) >= (int)sizeof candidate ||
-        !plat_file_exists(candidate)) {
-        plat_xchg32(&rh_state, -1);
-        plat_mutex_unlock(&rh_lock);
-        return 0;
-    }
-    void *mod = plat_lib_open(candidate);
-    if (!mod) {
-        char err[128];
-        plat_lib_error(err, sizeof err);
-        plat_xchg32(&rh_state, -1);
-        plat_mutex_unlock(&rh_lock);
-        rt_log("input: cannot load %s (%s), falling back to standard SDL rumble", libname, err);
-        return 0;
-    }
-#define RH_SYM(name) (pfn_renhdrum_##name)plat_lib_sym(mod, "renhdrum_" #name)
-    rh.version = RH_SYM(version);
-    rh.settings_default = RH_SYM(settings_default);
-    rh.settings_resolve_pure = RH_SYM(settings_resolve_pure);
-    rh.engine_create = RH_SYM(engine_create);
-    rh.engine_destroy = RH_SYM(engine_destroy);
-    rh.engine_apply_settings = RH_SYM(engine_apply_settings);
-    rh.engine_push_sample = RH_SYM(engine_push_sample);
-    rh.engine_push_half_sample = RH_SYM(engine_push_half_sample);
-    rh.engine_tick = RH_SYM(engine_tick);
-    rh.pro2_create = RH_SYM(pro2_create);
-    rh.pro2_destroy = RH_SYM(pro2_destroy);
-    rh.pro2_push_half_sample = RH_SYM(pro2_push_half_sample);
-    rh.pro2_build_report = RH_SYM(pro2_build_report);
-    rh.pro2_silent_report = RH_SYM(pro2_silent_report);
-    rh.dualsense_dsp_create = RH_SYM(dualsense_dsp_create);
-    rh.dualsense_dsp_destroy = RH_SYM(dualsense_dsp_destroy);
-    rh.dualsense_dsp_set_target = RH_SYM(dualsense_dsp_set_target);
-    rh.dualsense_dsp_set_half_target = RH_SYM(dualsense_dsp_set_half_target);
-    rh.dualsense_dsp_set_speaker = RH_SYM(dualsense_dsp_set_speaker);
-    rh.dualsense_dsp_fill_f32 = RH_SYM(dualsense_dsp_fill_f32);
-    rh.dualsense_dsp_build_bt_report = RH_SYM(dualsense_dsp_build_bt_report);
-    rh.dualsense_dsp_build_bt36_report = RH_SYM(dualsense_dsp_build_bt36_report);
-    rh.hd_haptics_speaker_block = RH_SYM(hd_haptics_speaker_block);
-    rh.hd_haptics_trigger_block = RH_SYM(hd_haptics_trigger_block);
-    rh.tri_trigger_create = RH_SYM(tri_trigger_create);
-    rh.tri_trigger_destroy = RH_SYM(tri_trigger_destroy);
-    rh.tri_trigger_update = RH_SYM(tri_trigger_update);
-    rh.tri_trigger_note_action = RH_SYM(tri_trigger_note_action);
-    rh.trigger_preset_create = RH_SYM(trigger_preset_create);
-    rh.trigger_preset_destroy = RH_SYM(trigger_preset_destroy);
-    rh.trigger_preset_set = RH_SYM(trigger_preset_set);
-    rh.trigger_preset_tick = RH_SYM(trigger_preset_tick);
-    rh.xbox_rumble_create = RH_SYM(xbox_rumble_create);
-    rh.xbox_rumble_destroy = RH_SYM(xbox_rumble_destroy);
-    rh.xbox_rumble_push_half_sample = RH_SYM(xbox_rumble_push_half_sample);
-    rh.xbox_rumble_tick = RH_SYM(xbox_rumble_tick);
-    rh.xbox_rumble_resend = RH_SYM(xbox_rumble_resend);
-    rh.set_nx2_mode = RH_SYM(set_nx2_mode);
-    rh.valve_grip_dsp_create = RH_SYM(valve_grip_dsp_create);
-    rh.valve_grip_dsp_create_ex = RH_SYM(valve_grip_dsp_create_ex);
-    rh.valve_grip_build_report = RH_SYM(valve_grip_build_report);
-    rh.valve_grip_mode_tick = RH_SYM(valve_grip_mode_tick);
-    rh.valve_grip_mode_off = RH_SYM(valve_grip_mode_off);
-    rh.device_classify = RH_SYM(device_classify);
-    rh.claim_status_text = RH_SYM(claim_status_text);
-#undef RH_SYM
-
-    if (!rh.version || !rh.engine_create || !rh.engine_destroy || !rh.engine_apply_settings ||
-        !rh.engine_push_sample || !rh.engine_tick || !rh.dualsense_dsp_create || !rh.dualsense_dsp_destroy ||
-        !rh.dualsense_dsp_set_target || !rh.dualsense_dsp_fill_f32 || !rh.dualsense_dsp_build_bt_report) {
-        memset(&rh, 0, sizeof rh);
-        plat_xchg32(&rh_state, -1);
-        plat_mutex_unlock(&rh_lock);
-        rt_log("input: %s is missing required exports, falling back to standard SDL rumble", libname);
-        return 0;
-    }
-    uint32_t ver = rh.version();
-    if (!RENHDRUM_ABI_COMPATIBLE(ver)) {
-        memset(&rh, 0, sizeof rh);
-        plat_xchg32(&rh_state, -1);
-        plat_mutex_unlock(&rh_lock);
-        rt_log("input: %s ABI v%u.%u.%u is incompatible with expected v%u.%u.%u+, falling back to standard SDL rumble",
-               libname, ver >> 16 & 0xff, ver >> 8 & 0xff, ver & 0xff,
-               RENHDRUM_VERSION >> 16 & 0xff, RENHDRUM_VERSION >> 8 & 0xff, RENHDRUM_VERSION & 0xff);
-        return 0;
-    }
-    if (rh.set_nx2_mode) rh.set_nx2_mode(0);   // Switch 1 title
-    plat_xchg32(&rh_state, 1);
-    plat_mutex_unlock(&rh_lock);
-    rt_log("input: loaded %s (ABI v%u.%u.%u)", libname, ver >> 16 & 0xff, ver >> 8 & 0xff, ver & 0xff);
-    return 1;
-}
-
-int input_renhdrum_available(void) {
-    return renhdrum_load();
-}
-
-static void renhdrum_read_cfg(void) {
-    rh_cfg_seen = cfg_version();
-    rh_hd_on = cfg_bool("TOTK_HD_RUMBLE") != 0;
-    const char *spd = cfg_value("TOTK_HD_RUMBLE_BT_SPEED");
-    rh_bt_level = !strcasecmp(spd, "stable") ? 1 : !strcasecmp(spd, "balanced") ? 2 : !strcasecmp(spd, "compatible") ? 4 : 3;
-    rh_hd_crisp = cfg_bool("TOTK_HD_RUMBLE_CRISP") != 0;
-    rh_hd_bt_crisp = cfg_bool("TOTK_HD_RUMBLE_BT_CRISP") != 0;
-    const char *ds = cfg_value("TOTK_DUALSENSE_HAPTICS");
-    if (!strcasecmp(ds, "0") || !strcasecmp(ds, "off") || !strcasecmp(ds, "false")) {
-        rh_ds_on = 0;
-        rh_ds_hd_haptics = 0;
-    } else if (!strcasecmp(ds, "standard") || !strcasecmp(ds, "haptics")) {
-        rh_ds_on = 1;
-        rh_ds_hd_haptics = 0;
-    } else {
-        rh_ds_on = 1;
-        rh_ds_hd_haptics = 1;
-    }
-    int vol = cfg_int("TOTK_DUALSENSE_VOLUME");
-    rh_ds_vol = vol < 10 ? 10 : vol > 100 ? 100 : vol;
-    rh_ds_crisp = cfg_bool("TOTK_DUALSENSE_CRISP") != 0;
-    rh_ds_bt_crisp = cfg_bool("TOTK_DUALSENSE_BT_CRISP") != 0;
-    const char *dt = cfg_value("TOTK_DUALSENSE_TRIGGERS");
-    if (!strcasecmp(dt, "0") || !strcasecmp(dt, "off") || !strcasecmp(dt, "false")) {
-        rh_ds_trig_lvl = DS_TRIG_OFF;
-        rh_ds_trig_scale = 0.0f;
-    } else if (!strcasecmp(dt, "low") || !strcmp(dt, "1") || !strcmp(dt, "2") || !strcmp(dt, "3")) {
-        rh_ds_trig_lvl = DS_TRIG_LOW;
-        rh_ds_trig_scale = 0.45f;
-    } else if (!strcasecmp(dt, "high") || !strcmp(dt, "7") || !strcmp(dt, "8") || !strcasecmp(dt, "true")) {
-        rh_ds_trig_lvl = DS_TRIG_HIGH;
-        rh_ds_trig_scale = 1.00f;
-    } else {
-        rh_ds_trig_lvl = DS_TRIG_MEDIUM;
-        rh_ds_trig_scale = 0.75f;
-    }
-    rh_ds_trig_vib = cfg_bool("TOTK_DUALSENSE_TRIGGER_VIBRATION") != 0;
-    rh_xbox_on = cfg_bool("TOTK_XBOX_RUMBLE") != 0;
-    rh_xbox_trig = cfg_bool("TOTK_XBOX_TRIGGERS") != 0;
-    rh_steam_on = cfg_bool("TOTK_STEAM_RUMBLE") != 0;
-    int svol = cfg_int("TOTK_STEAM_VOLUME");
-    rh_steam_vol = svol < 10 ? 10 : svol > 100 ? 100 : svol;
-    rh_steam_crisp = cfg_bool("TOTK_STEAM_CRISP") != 0;
-}
-
-static RenHdcSettings renhdrum_make_settings(void) {
-    RenHdcSettings s;
-    memset(&s, 0, sizeof s);
-    if (rh.settings_default) rh.settings_default(&s);
-    s.enabled = rh_hd_on != 0;
-    s.usb_interval_ms = 15;
-    s.bluetooth_level = rh_bt_level;
-    s.usb_auto_slow = true;
-    s.sync_to_input = false;
-    s.click_pulse = false;
-    s.sync_bluetooth = false;
-    s.usb_no_queue = false;
-    s.usb_pause_ms = 0;
-    s.envelope_5ms = true;
-    s.frequency_in_packet = true;
-    s.frequency_both_bands = true;
-    s.bt_after_input = false;
-    s.crisp_notes = rh_hd_crisp != 0;
-    s.bt_crisp_notes = rh_hd_bt_crisp != 0;
-    s.bt_fast = false;
-    return s;
-}
-
-static void dsp_push_target(RenHdcDualSenseDsp *dsp, int side, float left_al, float left_fl, float left_ah,
-                            float left_fh, float right_al, float right_fl, float right_ah, float right_fh) {
-    plat_mutex_lock(&dsp_lock);
-    if (side == 0 && rh.dualsense_dsp_set_half_target)
-        rh.dualsense_dsp_set_half_target(dsp, false, left_al, left_fl, left_ah, left_fh);
-    else if (side == 1 && rh.dualsense_dsp_set_half_target)
-        rh.dualsense_dsp_set_half_target(dsp, true, right_al, right_fl, right_ah, right_fh);
-    else
-        rh.dualsense_dsp_set_target(dsp, left_al, left_fl, left_ah, left_fh, right_al, right_fl, right_ah, right_fh);
-    plat_mutex_unlock(&dsp_lock);
-}
-
-static int dualsense_has_trigger_api(void) {
-    return rh.hd_haptics_trigger_block != NULL;
-}
-
-static unsigned ds_trig_route(int action);
-
-static void dualsense_send_trigger_effect(int is_right, const uint8_t *eff11_or_null, uint64_t now_ns) {
-    if (!pad || !pad_ds5 || !rh.hd_haptics_trigger_block) return;
-    int bt36 = ds_is_bt && ds_bt_report36 && ds_hid && dualsense_dsp && rh.dualsense_dsp_build_bt36_report;
-    if (bt36) {
-        int was_on = ds_bt_effect_set[is_right] && ds_bt_effect[is_right][0] != DS_MODE_OFF_BYTE;
-        uint8_t prev_mode = ds_bt_effect_set[is_right] ? ds_bt_effect[is_right][0] : DS_MODE_OFF_BYTE;
-        if (eff11_or_null) memcpy(ds_bt_effect[is_right], eff11_or_null, DS_EFFECT_BYTES);
-        else memcpy(ds_bt_effect[is_right], DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-        int is_off = ds_bt_effect[is_right][0] == DS_MODE_OFF_BYTE;
-        int mode_changed = ds_bt_effect[is_right][0] != prev_mode;
-        unsigned preset_route = ds_trig_route(B_ZL) | ds_trig_route(B_ZR);
-        int immediate = (was_on && is_off) || (mode_changed && ((preset_route >> is_right) & 1u));
-        ds_bt_effect_set[is_right] = 1;
-        ds_bt_trigger_dirty = 1;
-        ds_triggers_touched = 1;
-        plat_xchg32(&haptics_work, 1);
-        if (now_ns && (immediate || now_ns >= ds_bt_next_ns)) {
-            if (immediate) ds_bt_next_ns = now_ns;
-            dualsense_bt_tick(now_ns);
-        }
-        return;
-    }
-    uint8_t blk[RENHDRUM_DS5_EFFECTS_SIZE];
-    if (rh.hd_haptics_trigger_block(is_right, eff11_or_null, blk) == RENHDRUM_OK) {
-        if (!SDL_SendGamepadEffect(pad, blk, sizeof blk)) {
-            rt_log("input: \"%s\" rejected DualSense trigger block (%s)", SDL_GetGamepadName(pad), SDL_GetError());
-            pad_ds5 = 0;
-            return;
-        }
-        ds_triggers_touched = 1;
-    }
-}
-
-static void dualsense_release_triggers(SDL_Gamepad *target_pad) {
-    memset(ds_bt_effect_set, 0, sizeof ds_bt_effect_set);
-    ds_bt_trigger_dirty = 0;
-    if (!ds_triggers_touched || !target_pad || !SDL_GamepadConnected(target_pad) || !rh.hd_haptics_trigger_block) {
-        ds_triggers_touched = 0;
-        return;
-    }
-    for (int is_right = 0; is_right <= 1; is_right++) {
-        uint8_t blk[RENHDRUM_DS5_EFFECTS_SIZE];
-        if (rh.hd_haptics_trigger_block(is_right, NULL, blk) == RENHDRUM_OK)
-            SDL_SendGamepadEffect(target_pad, blk, sizeof blk);
-    }
-    ds_triggers_touched = 0;
-}
-
-static void dualsense_sync_triggers(uint64_t now_ns) {
-    int want_tri = pad_ds5 && rh_ds_trig_vib && dualsense_has_trigger_api() &&
-                   rh.tri_trigger_create && rh.tri_trigger_destroy && rh.tri_trigger_update;
-    int want_preset = pad_ds5 && rh_ds_trig_lvl != DS_TRIG_OFF && dualsense_has_trigger_api() &&
-                      rh.trigger_preset_create && rh.trigger_preset_destroy &&
-                      rh.trigger_preset_set && rh.trigger_preset_tick;
-    int need_clear[2] = {0, 0};
-    for (int s = 0; s < 2; s++) {
-        if (want_tri && !ds_tri[s]) {
-            ds_tri[s] = rh.tri_trigger_create();
-            ds_tri_valid[s] = 0;
-            ds_tri_fresh[s] = 0;
-            memcpy(ds_tri_last[s], DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-            if (ds_tri[s] && s == 0) rt_log("input: RenHDrum DualSense L2/R2 reactive trigger vibration on");
-        } else if (!want_tri && ds_tri[s]) {
-            rh.tri_trigger_destroy(ds_tri[s]);
-            ds_tri[s] = NULL;
-            if (ds_tri_valid[s]) need_clear[s] = 1;
-            ds_tri_valid[s] = 0;
-            ds_tri_fresh[s] = 0;
-            memcpy(ds_tri_last[s], DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-        }
-        if (want_preset && !ds_preset[s]) {
-            ds_preset[s] = rh.trigger_preset_create();
-            ds_preset_active[s] = 0;
-            ds_preset_id_sent[s] = 0xFF;
-            ds_preset_lvl_milli[s] = -1;
-            ds_preset_set_ms[s] = 0;
-            memcpy(ds_preset_last[s], DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-            if (ds_preset[s] && s == 0)
-                rt_log("input: RenHDrum DualSense adaptive trigger presets on (intensity %s, %.0f%%)",
-                       rh_ds_trig_lvl == DS_TRIG_LOW ? "low" : rh_ds_trig_lvl == DS_TRIG_HIGH ? "high" : "medium",
-                       rh_ds_trig_scale * 100.0f);
-        } else if (!want_preset && ds_preset[s]) {
-            rh.trigger_preset_destroy(ds_preset[s]);
-            ds_preset[s] = NULL;
-            if (ds_preset_active[s]) need_clear[s] = 1;
-            ds_preset_active[s] = 0;
-            ds_preset_id_sent[s] = 0;
-            ds_preset_lvl_milli[s] = 0;
-            ds_preset_set_ms[s] = 0;
-            ds_pulse_until_ms[s] = 0;
-            ds_pulse_kind[s] = DS_PULSE_NONE;
-            memcpy(ds_preset_last[s], DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-            ds_bow_active = 0;
-            ds_bow_lvl = 0.0f;
-            ds_bow_scale = 0.0f;
-            ds_bow_fire_cd_ms = 0;
-            ds_bow_recover_until_ms = 0;
-            ds_zl_guard_latched = 0;
-            ds_zl_guard_lvl = 0.0f;
-            ds_zl_guard_hp_max = -1;
-            ds_zl_guard_scale = 0.0f;
-            ds_zl_impact_hold_until_ms = 0;
-            ds_parry_pulse_cd_ms = 0;
-            ds_zl_tri_mute_until_ms = 0;
-            ds_zr_tri_mute_until_ms = 0;
-        }
-    }
-    for (int s = 0; s < 2; s++) {
-        if (need_clear[s]) {
-            const uint8_t *fallback = ds_tri_valid[s] ? ds_tri_last[s] : ds_preset_active[s] ? ds_preset_last[s] : NULL;
-            dualsense_send_trigger_effect(s, fallback, now_ns);
-        }
-    }
-    if (ds_preset[0] || ds_preset[1]) plat_xchg32(&haptics_work, 1);
-}
-
-static int pad_layout_get(void);
-
-// Under lock: which physical DualSense triggers the active gamepad binding table puts on Switch button `action`
-// (B_ZR / B_ZL): bit 0 = L2 (PAD_ZL), bit 1 = R2 (PAD_ZR), 0 when the action is bound to no trigger (R1/L1, a face
-// button, a paddle or nothing), so no adaptive trigger motor acts for it. Follows the remapping rows and bind_ lines
-// live (binds_refresh rebuilds input_map under the same lock).
-static unsigned ds_trig_route(int action) {
-    uint8_t pads[INPUT_PAD_BINDING_MAX];
-    int n = input_map_pads_of(&input_map, action, pad_layout_get(), pads, INPUT_PAD_BINDING_MAX);
-    unsigned mask = 0;
-    for (int i = 0; i < n; i++) {
-        if (pads[i] == PAD_ZL) mask |= 1u;
-        else if (pads[i] == PAD_ZR) mask |= 2u;
-    }
-    return mask;
-}
-
-static const char *ds_route_name(unsigned m) {
-    return m == 3u ? "L2+R2" : m == 2u ? "R2" : m == 1u ? "L2" : "none";
-}
-
-static int dualsense_in_nonplay(const InputGameplayState *gs) {
-    return menu_is_open() || g_block != 0 || quicksave_busy() || freecam_state() == FREECAM_MOVE ||
-           frame_step_world_us() < 0 || menu_cursor_menu() || menu_cursor_map() ||
-           menu_cursor_dialogue() || menu_cursor_nonplay() || movie_playing() ||
-           !input_camera_playable() || input_camera_context() == INPUT_CAM_DISABLED ||
-           (gs && (gs->flags & INPUT_PLAYER_IN_EVENT) != 0);
-}
-
-static int can_use_bow_draw_state(const InputGameplayState *gs, int ctx) {
-    if (dualsense_in_nonplay(gs)) return 0;
-    if (ctx == INPUT_CAM_SCOPE || ctx == INPUT_CAM_ABILITY ||
-        ctx == INPUT_CAM_ULTRAHAND_OBJECT || ctx == INPUT_CAM_MENU_WHEEL || menu_cursor_strip())
-        return 0;
-    uint32_t f = gs->flags;
-    if (!(f & INPUT_PLAYER_FOUND)) return 0;
-    if (!(f & INPUT_PLAYER_BOW_EQUIPPED) || gs->bow_hp == 0) return 0;
-    if (f & (INPUT_PLAYER_NON_BOW_ACTION | INPUT_PLAYER_ABILITY | INPUT_PLAYER_FUSE_AIM | INPUT_PLAYER_IN_EVENT))
-        return 0;
-    return 1;
-}
-
-// Under lock: 1 while Link can draw an equipped bow on DualSense, aligning nn::hid ZR hysteresis (0.70 / 0.55)
-// with the constantly pre-engaged TENSION trigger so smooth progressive resistance is present across the draw.
-static int bow_zr_threshold_active(void) {
-    if (!pad_ds5 || rh_ds_trig_lvl == DS_TRIG_OFF) return 0;
-    InputGameplayState gs;
-    input_gameplay_state(&gs);
-    return can_use_bow_draw_state(&gs, input_camera_context());
-}
-
-static int can_use_shield_guard_state(const InputGameplayState *gs, int ctx) {
-    if (dualsense_in_nonplay(gs)) return 0;
-    if (ctx == INPUT_CAM_VEHICLE || ctx == INPUT_CAM_SCOPE || ctx == INPUT_CAM_ABILITY ||
-        ctx == INPUT_CAM_ULTRAHAND_OBJECT || ctx == INPUT_CAM_MENU_WHEEL || menu_cursor_strip())
-        return 0;
-    uint32_t f = gs->flags;
-    if (!(f & INPUT_PLAYER_FOUND)) return 0;
-    if (!(f & INPUT_PLAYER_SHIELD_EQUIPPED) || gs->shield_hp == 0) return 0;
-    if (f & (INPUT_PLAYER_BOW_HAND | INPUT_PLAYER_BOW_DRAWN |
-             INPUT_PLAYER_BOW_USING | INPUT_PLAYER_BOW_CHARGING |
-             INPUT_PLAYER_TWO_HAND_WEAPON | INPUT_PLAYER_AIRBORNE |
-             INPUT_PLAYER_NON_SHIELD_ACTION | INPUT_PLAYER_AIRBORNE_BOW |
-             INPUT_PLAYER_ABILITY | INPUT_PLAYER_FUSE_AIM | INPUT_PLAYER_SHIELD_SURF | INPUT_PLAYER_IN_EVENT))
-        return 0;
-    return 1;
-}
-
-// Under lock: 1 while Link can guard with an equipped shield on DualSense, aligning nn::hid ZL hysteresis (0.45 / 0.15)
-// with the constantly pre-engaged HEAVY_LOAD trigger so physical resistance is present before shield guard engages in-game.
-static int zl_shield_threshold_active(void) {
-    if (!pad_ds5 || rh_ds_trig_lvl == DS_TRIG_OFF) return 0;
-    InputGameplayState gs;
-    input_gameplay_state(&gs);
-    return can_use_shield_guard_state(&gs, input_camera_context());
-}
-
-// Cancels any active impact pulse or 200 ms soft-release inside TriggerPreset so OFF takes effect immediately.
-static void ds_preset_force_off(RenHdcTriggerPreset *p, uint32_t now_ms) {
-    if (!p || !rh.trigger_preset_set) return;
-    rh.trigger_preset_set(p, RENHDRUM_TRIG_TENSION, 0.01f, now_ms);
-    rh.trigger_preset_set(p, RENHDRUM_TRIG_OFF, 0.0f, now_ms);
-}
-
-// Recreates ds_preset[s] so RenHDrum's 80 ms IMPACT_COOLDOWN_MS never blocks a weapon/shield shatter kick.
-static void ds_preset_start_shatter_pulse(int s, float level, uint32_t now_ms) {
-    if (s < 0 || s > 1 || !ds_preset[s] || !rh.trigger_preset_set) return;
-    if (rh.trigger_preset_create && rh.trigger_preset_destroy) {
-        RenHdcTriggerPreset *fresh = rh.trigger_preset_create();
-        if (fresh) {
-            rh.trigger_preset_destroy(ds_preset[s]);
-            ds_preset[s] = fresh;
-        } else {
-            ds_preset_force_off(ds_preset[s], now_ms);
-        }
-    } else {
-        ds_preset_force_off(ds_preset[s], now_ms);
-    }
-    rh.trigger_preset_set(ds_preset[s], RENHDRUM_TRIG_IMPACT_PULSE, level, now_ms);
-    ds_preset_id_sent[s] = RENHDRUM_TRIG_OFF;
-    ds_preset_lvl_milli[s] = 0;
-    ds_preset_set_ms[s] = now_ms;
-    ds_pulse_until_ms[s] = now_ms + 100u;
-    ds_pulse_kind[s] = DS_PULSE_SHATTER_OFF;
-}
-
-static void dualsense_feed_presets(uint32_t now_ms, uint64_t now_ns, const uint8_t depth[2], const float raw_unit[2],
-                                   const InputGameplayState *gs, uint32_t gev, int nonplay, int entered_nonplay) {
-    (void)depth;
-    if (!ds_preset[0] && !ds_preset[1]) return;
-    // ZR-bound actions (bow, Ultrahand hold) and ZL-bound actions (shield, lock-on) go to whichever physical
-    // triggers are bound to them; a trigger bound to both follows ZR.
-    unsigned zr_route = ds_trig_route(B_ZR), zl_route = ds_trig_route(B_ZL) & ~ds_trig_route(B_ZR);
-    static unsigned logged_routes = ~0u;
-    if ((zr_route | zl_route << 4) != logged_routes) {
-        logged_routes = zr_route | zl_route << 4;
-        rt_log("input: DualSense adaptive triggers follow the bindings: ZR -> %s, ZL -> %s", ds_route_name(zr_route),
-               ds_route_name(zl_route));
-    }
-    float zr_travel = 0.0f, zl_travel = 0.0f;
-    for (int s = 0; s < 2; s++) {
-        if ((zr_route >> s & 1u) && raw_unit[s] > zr_travel) zr_travel = raw_unit[s];
-        if ((zl_route >> s & 1u) && raw_unit[s] > zl_travel) zl_travel = raw_unit[s];
-    }
-
-    uint8_t want_id[2] = {RENHDRUM_TRIG_OFF, RENHDRUM_TRIG_OFF};
-    float want_lvl[2] = {0.0f, 0.0f};
-    if (nonplay || rh_ds_trig_lvl == DS_TRIG_OFF) {
-        ds_bow_active = 0;
-        ds_bow_lvl = 0.0f;
-        ds_bow_scale = 0.0f;
-        ds_bow_recover_until_ms = 0;
-        ds_fuse_aim_active = 0;
-        ds_zl_guard_latched = 0;
-        ds_zl_guard_lvl = 0.0f;
-        ds_zl_guard_hp_max = -1;
-        ds_zl_guard_scale = 0.0f;
-        ds_zl_impact_hold_until_ms = 0;
-        ds_pulse_until_ms[0] = ds_pulse_until_ms[1] = 0;
-        ds_pulse_kind[0] = ds_pulse_kind[1] = DS_PULSE_NONE;
-        if (entered_nonplay) {
-            for (int s = 0; s < 2; s++) ds_preset_id_sent[s] = 0xFF;
-        }
-    } else {
-        float scale = rh_ds_trig_scale;
-        float full_lvl = 1.00f * scale;
-        uint32_t pstate = gs->flags;
-        int ctx = input_camera_context();
-        uint64_t buttons = input_buttons_last();
-        uint8_t zr_id = RENHDRUM_TRIG_OFF, zl_id = RENHDRUM_TRIG_OFF;
-        float zr_lvl = 0.0f, zl_lvl = 0.0f;
-
-        int zl_kick_expired = 0;
-        for (int s = 0; s < 2; s++) {
-            if (ds_pulse_until_ms[s] && (int32_t)(ds_pulse_until_ms[s] - now_ms) <= 0) {
-                uint8_t kind = ds_pulse_kind[s];
-                ds_pulse_until_ms[s] = 0;
-                ds_pulse_kind[s] = DS_PULSE_NONE;
-                ds_preset_id_sent[s] = 0xFF;
-                if (kind == DS_PULSE_SHATTER_OFF) {
-                    ds_preset_force_off(ds_preset[s], now_ms);
-                } else if (kind == DS_PULSE_BOW_FIRE) {
-                    static int logged_bow_kick_end;
-                    ds_preset_force_off(ds_preset[s], now_ms);
-                    if (logged_bow_kick_end < 20) {
-                        int32_t rec_rem = ds_bow_recover_until_ms ? (int32_t)(ds_bow_recover_until_ms - now_ms) : 0;
-                        if (rec_rem < 0) rec_rem = 0;
-                        logged_bow_kick_end++;
-                        rt_log("input: DualSense ZR bow fire kick finished -> OFF (recovery remaining %dms)", rec_rem);
-                    }
-                } else if (kind == DS_PULSE_SHIELD_BLOCK) {
-                    if (ds_preset[s]) rh.trigger_preset_set(ds_preset[s], RENHDRUM_TRIG_OFF, 0.0f, now_ms);
-                    zl_kick_expired = 1;
-                } else if (kind == DS_PULSE_FUSE_ATTACH) {
-                    static int logged_fuse_kick_end;
-                    ds_preset_force_off(ds_preset[s], now_ms);
-                    if (logged_fuse_kick_end < 20) {
-                        logged_fuse_kick_end++;
-                        rt_log("input: DualSense Fuse attach IMPACT_PULSE finished -> OFF");
-                    }
-                } else if (ds_preset[s]) {
-                    rh.trigger_preset_set(ds_preset[s], RENHDRUM_TRIG_OFF, 0.0f, now_ms);
-                }
-            }
-        }
-
-        // Parry rumble spike check in case parry landed with no shield HP drop (perfect timing preserves durability).
-        if ((pstate & INPUT_PLAYER_SHIELD_PARRY) &&
-            (ds_tri_sample[0][0] >= 0.45f || ds_tri_sample[0][2] >= 0.45f ||
-             ds_tri_sample[1][0] >= 0.45f || ds_tri_sample[1][2] >= 0.45f) &&
-            (int32_t)(now_ms - ds_parry_pulse_cd_ms) >= 0) {
-            gev |= INPUT_EVENT_SHIELD_IMPACT;
-        }
-
-        if (ds_zl_impact_hold_until_ms && (int32_t)(ds_zl_impact_hold_until_ms - now_ms) <= 0)
-            ds_zl_impact_hold_until_ms = 0;
-        int can_use_shield_guard = zl_route != 0 && !(gev & INPUT_EVENT_SHIELD_BREAK) &&
-                                   !(pstate & INPUT_PLAYER_SHIELD_SURF) &&
-                                   can_use_shield_guard_state(gs, ctx);
-
-        if (gev & INPUT_EVENT_BOW_BREAK) {
-            static int logged_bow_brk;
-            if (logged_bow_brk < 20) {
-                logged_bow_brk++;
-                rt_log("input: DualSense bow shatter kick + VCM burst");
-            }
-            haptics_start_shatter_burst_locked(1, now_ns);
-            ds_bow_active = 0;
-            ds_bow_recover_until_ms = now_ms + 460u;
-            ds_zr_tri_mute_until_ms = now_ms + 300u;
-            for (int s = 0; s < 2; s++) {
-                if ((zr_route >> s & 1u) && ds_preset[s]) ds_preset_start_shatter_pulse(s, full_lvl, now_ms);
-            }
-        }
-
-        if (gev & INPUT_EVENT_SHIELD_BREAK) {
-            static int logged_shd_brk;
-            if (logged_shd_brk < 20) {
-                logged_shd_brk++;
-                rt_log("input: DualSense shield shatter kick + VCM burst");
-            }
-            haptics_start_shatter_burst_locked(0, now_ns);
-            ds_zl_guard_latched = 0;
-            ds_zl_impact_hold_until_ms = 0;
-            for (int s = 0; s < 2; s++) {
-                if ((zl_route >> s & 1u) && ds_preset[s]) ds_preset_start_shatter_pulse(s, full_lvl, now_ms);
-            }
-        } else if ((gev & INPUT_EVENT_SHIELD_IMPACT) && (int32_t)(now_ms - ds_parry_pulse_cd_ms) >= 0) {
-            static int logged_shd_imp;
-            ds_parry_pulse_cd_ms = now_ms + 320u;
-            ds_zl_impact_hold_until_ms = now_ms + 260u;
-            ds_zl_tri_mute_until_ms = now_ms + 300u;
-            haptics_start_shield_impact_locked(zl_route == 2u ? 1 : 0, now_ns);
-            int blocking_now = can_use_shield_guard &&
-                               ((pstate & (INPUT_PLAYER_SHIELD_GUARD | INPUT_PLAYER_SHIELD_IMPACT |
-                                           INPUT_PLAYER_SHIELD_PARRY | INPUT_PLAYER_SHIELD_DRAWN)) != 0 ||
-                                (buttons & (1ull << B_ZL)) != 0);
-            if (blocking_now) {
-                float block_lvl = fminf(1.0f, 0.55f * scale);
-                for (int s = 0; s < 2; s++) {
-                    if (!(zl_route >> s & 1u) || !ds_preset[s] || ds_pulse_kind[s] == DS_PULSE_SHATTER_OFF) continue;
-                    rh.trigger_preset_set(ds_preset[s], RENHDRUM_TRIG_IMPACT_PULSE, block_lvl, now_ms);
-                    ds_preset_id_sent[s] = 0xFF;
-                    ds_preset_lvl_milli[s] = 0;
-                    ds_preset_set_ms[s] = now_ms;
-                    ds_pulse_until_ms[s] = now_ms + 100u;
-                    ds_pulse_kind[s] = DS_PULSE_SHIELD_BLOCK;
-                }
-                if (logged_shd_imp < 20) {
-                    logged_shd_imp++;
-                    rt_log("input: DualSense ZL shield block IMPACT_PULSE kick (level %.2f, 100ms, zl=%.2f, B_ZL=%d) + VCM thud",
-                           block_lvl, zl_travel, (buttons & (1ull << B_ZL)) != 0);
-                }
-            } else if (logged_shd_imp < 20) {
-                logged_shd_imp++;
-                rt_log("input: DualSense shield impact VCM thud (zl=%.2f, B_ZL=%d)",
-                       zl_travel, (buttons & (1ull << B_ZL)) != 0);
-            }
-        }
-
-        int bow_charging = (pstate & INPUT_PLAYER_BOW_CHARGING) != 0;
-        int can_use_bow = zr_route != 0 && !(gev & INPUT_EVENT_BOW_BREAK) && can_use_bow_draw_state(gs, ctx);
-
-        // Clear post-shot recovery once the cooldown finishes, or immediately if the game confirms the next arrow
-        // has already begun charging (e.g. quick-shot bows after >= 120 ms).
-        int in_bow_recovery = 0;
-        if (ds_bow_recover_until_ms) {
-            int32_t rem = (int32_t)(ds_bow_recover_until_ms - now_ms);
-            if (rem <= 0 || !can_use_bow || (bow_charging && rem <= 340)) {
-                ds_bow_recover_until_ms = 0;
-            } else {
-                in_bow_recovery = 1;
-            }
-        }
-
-        // Mute reactive trigger vibration on ZR whenever Link can draw a bow or is in post-shot recovery,
-        // preventing any false buzz on fast ZR taps during nocking/cooldown.
-        if (can_use_bow || in_bow_recovery)
-            ds_zr_tri_mute_until_ms = now_ms + 250u;
-
-        // Bow release triggers an 85 ms IMPACT_PULSE recoil kick + VCM shot pulse on INPUT_EVENT_BOW_FIRE, then drops
-        // to OFF for the remainder of post-shot recovery before restoring pre-engaged TENSION.
-        int bow_fired_ev = (gev & INPUT_EVENT_BOW_FIRE) != 0;
-        if (bow_fired_ev) {
-            ds_bow_active = 0;
-            ds_bow_recover_until_ms = now_ms + 460u;
-            in_bow_recovery = 1;
-            ds_zr_tri_mute_until_ms = now_ms + 300u;
-            if (!(gev & INPUT_EVENT_BOW_BREAK) && (int32_t)(now_ms - ds_bow_fire_cd_ms) >= 0) {
-                int arrows = gs->bow_arrows > 0 ? gs->bow_arrows : 1;
-                float mult = arrows >= 3 ? 0.95f : arrows == 2 ? 0.75f : 0.55f;
-                float kick_lvl = fminf(1.0f, mult * scale);
-                for (int s = 0; s < 2; s++) {
-                    if (!(zr_route >> s & 1u) || !ds_preset[s] || ds_pulse_kind[s] == DS_PULSE_SHATTER_OFF) continue;
-                    ds_preset_force_off(ds_preset[s], now_ms);
-                    rh.trigger_preset_set(ds_preset[s], RENHDRUM_TRIG_IMPACT_PULSE, kick_lvl, now_ms);
-                    ds_preset_id_sent[s] = RENHDRUM_TRIG_OFF;
-                    ds_preset_lvl_milli[s] = 0;
-                    ds_preset_set_ms[s] = now_ms;
-                    ds_pulse_until_ms[s] = now_ms + 85u;
-                    ds_pulse_kind[s] = DS_PULSE_BOW_FIRE;
-                }
-                int side = zr_route == 1u ? 0 : zr_route == 2u ? 1 : -1;
-                static int logged_bow_shot;
-                if (logged_bow_shot < 20) {
-                    logged_bow_shot++;
-                    rt_log("input: DualSense ZR bow fire IMPACT_PULSE kick (level %.2f, 85ms, %dx, zr=%.2f) + VCM shot pulse",
-                           kick_lvl, arrows, zr_travel);
-                }
-                haptics_start_bow_shot_locked(arrows, side, now_ns);
-                ds_bow_fire_cd_ms = now_ms + 180u;
-            } else {
-                for (int s = 0; s < 2; s++) {
-                    if (!(zr_route >> s & 1u) || !ds_pulse_until_ms[s] ||
-                        ds_pulse_kind[s] == DS_PULSE_SHATTER_OFF || ds_pulse_kind[s] == DS_PULSE_BOW_FIRE)
-                        continue;
-                    ds_pulse_until_ms[s] = 0;
-                    ds_pulse_kind[s] = DS_PULSE_NONE;
-                    ds_preset_id_sent[s] = 0xFF;
-                }
-            }
-        }
-
-        // ZR Bow: pre-engage constant RENHDRUM_TRIG_TENSION immediately whenever can_use_bow is true and not in
-        // post-shot recovery (no ZR analog threshold toggling or travel modulation), and drop immediately to OFF when false.
-        static int logged_zr_bow;
-        if (can_use_bow && !in_bow_recovery && !bow_fired_ev) {
-            if (!ds_bow_active || scale != ds_bow_scale) {
-                ds_bow_lvl = fminf(0.64f, 0.62f * scale);
-                ds_bow_scale = scale;
-            }
-            if (!ds_bow_active) {
-                for (int s = 0; s < 2; s++) {
-                    if (!(zr_route >> s & 1u) || !ds_pulse_until_ms[s] || ds_pulse_kind[s] == DS_PULSE_SHATTER_OFF)
-                        continue;
-                    if (ds_preset[s]) rh.trigger_preset_set(ds_preset[s], RENHDRUM_TRIG_OFF, 0.0f, now_ms);
-                    ds_pulse_until_ms[s] = 0;
-                    ds_pulse_kind[s] = DS_PULSE_NONE;
-                    ds_preset_id_sent[s] = 0xFF;
-                }
-                if (logged_zr_bow < 16) {
-                    logged_zr_bow++;
-                    rt_log("input: DualSense ZR bow TENSION pre-engaged (level %.2f, arrows=%dx, hp=%d)",
-                           ds_bow_lvl, gs->bow_arrows > 0 ? gs->bow_arrows : 1, gs->bow_hp);
-                }
-            }
-            ds_bow_active = 1;
-            zr_id = RENHDRUM_TRIG_TENSION;
-            zr_lvl = ds_bow_lvl;
-        } else {
-            if (ds_bow_active) {
-                if (logged_zr_bow < 16) {
-                    logged_zr_bow++;
-                    rt_log("input: DualSense ZR bow TENSION cleared (can_bow=%d, rec=%d, flags=0x%x, ctx=%d, hp=%d)",
-                           can_use_bow, in_bow_recovery, pstate, ctx, gs->bow_hp);
-                }
-                ds_bow_active = 0;
-            }
-            if (ctx == INPUT_CAM_ULTRAHAND_OBJECT) {
-                zr_id = RENHDRUM_TRIG_TWO_STAGE;
-                zr_lvl = 0.75f * full_lvl;
-            }
-        }
-
-        // ZL Shield Guard: pre-engage constant RENHDRUM_TRIG_HEAVY_LOAD immediately whenever can_use_shield_guard is
-        // true (no ZL analog threshold toggling or travel modulation) and drop immediately to OFF when it becomes false.
-        if (can_use_shield_guard)
-            ds_zl_tri_mute_until_ms = now_ms + 250u;
-
-        static int logged_zl_guard;
-        if ((pstate & INPUT_PLAYER_SHIELD_SURF) != 0) {
-            ds_zl_guard_latched = 0;
-            ds_zl_impact_hold_until_ms = 0;
-            zl_id = RENHDRUM_TRIG_ENGINE_ROUGH;
-            zl_lvl = 0.55f * full_lvl;
-        } else if (can_use_shield_guard) {
-            int32_t cur_max = gs->shield_hp_max;
-            if (!ds_zl_guard_latched || cur_max != ds_zl_guard_hp_max || scale != ds_zl_guard_scale) {
-                float wf = cur_max > 0
-                               ? 0.22f + 0.20f * fminf(1.0f, fmaxf(0.0f, ((float)cur_max - 8.0f) / 28.0f))
-                               : 0.30f;
-                ds_zl_guard_lvl = fminf(1.0f, wf * scale);
-                ds_zl_guard_hp_max = cur_max;
-                ds_zl_guard_scale = scale;
-            }
-            if (!ds_zl_guard_latched && logged_zl_guard < 16) {
-                logged_zl_guard++;
-                rt_log("input: DualSense ZL shield guard HEAVY_LOAD pre-engaged (level %.2f, hp_max=%d)",
-                       ds_zl_guard_lvl, cur_max);
-            }
-            if (zl_kick_expired && logged_zl_guard < 20) {
-                logged_zl_guard++;
-                rt_log("input: DualSense ZL shield block kick finished -> restored HEAVY_LOAD (level %.2f)",
-                       ds_zl_guard_lvl);
-            }
-            ds_zl_guard_latched = 1;
-            zl_id = RENHDRUM_TRIG_HEAVY_LOAD;
-            zl_lvl = ds_zl_guard_lvl;
-        } else {
-            if (zl_kick_expired && logged_zl_guard < 20) {
-                logged_zl_guard++;
-                rt_log("input: DualSense ZL shield block kick finished -> OFF (can_guard=0)");
-            }
-            if (ds_zl_guard_latched) {
-                if (logged_zl_guard < 16) {
-                    logged_zl_guard++;
-                    rt_log("input: DualSense ZL shield guard HEAVY_LOAD cleared (flags=0x%x, ctx=%d, hp=%d)",
-                           pstate, ctx, gs->shield_hp);
-                }
-                ds_zl_guard_latched = 0;
-            }
-        }
-
-        // Physical trigger s gets the effect of the Switch button bound to it; unbound triggers stay off.
-        for (int s = 0; s < 2; s++) {
-            if (zr_route >> s & 1u) {
-                want_id[s] = zr_id;
-                want_lvl[s] = zr_lvl;
-            } else if (zl_route >> s & 1u) {
-                want_id[s] = zl_id;
-                want_lvl[s] = zl_lvl;
-            }
-        }
-
-        // Fuse Ability: pre-engage TWO_STAGE detent while targeting, snap IMPACT_PULSE + VCM thump on attach,
-        // and immediately clear to OFF when canceled without attachment.
-        unsigned fuse_aim_route = zl_route ? zl_route : zr_route;
-        if ((gev & INPUT_EVENT_FUSE_ATTACH) && (int32_t)(now_ms - ds_fuse_attach_cd_ms) >= 0) {
-            ds_fuse_attach_cd_ms = now_ms + 250u;
-            ds_fuse_aim_active = 0;
-            float snap_lvl = fminf(1.0f, (gs->fuse_heavy ? 1.00f : 0.85f) * scale);
-            unsigned snap_route = (zl_route | zr_route);
-            int side = -1;
-            if (gs->fuse_target == INPUT_FUSE_TARGET_ARROW) {
-                snap_route = zr_route ? zr_route : zl_route;
-                side = (zr_route == 1u ? 0 : zr_route == 2u ? 1 : -1);
-            } else if (gs->fuse_target == INPUT_FUSE_TARGET_SHIELD) {
-                snap_route = zl_route ? zl_route : zr_route;
-                side = (zl_route == 2u ? 1 : 0);
-            }
-            for (int s = 0; s < 2; s++) {
-                if (!(snap_route >> s & 1u) || !ds_preset[s] || ds_pulse_kind[s] == DS_PULSE_SHATTER_OFF) continue;
-                ds_preset_force_off(ds_preset[s], now_ms);
-                rh.trigger_preset_set(ds_preset[s], RENHDRUM_TRIG_IMPACT_PULSE, snap_lvl, now_ms);
-                ds_preset_id_sent[s] = RENHDRUM_TRIG_OFF;
-                ds_preset_lvl_milli[s] = 0;
-                ds_preset_set_ms[s] = now_ms;
-                ds_pulse_until_ms[s] = now_ms + 100u;
-                ds_pulse_kind[s] = DS_PULSE_FUSE_ATTACH;
-            }
-            if (snap_route & zl_route) ds_zl_tri_mute_until_ms = now_ms + 300u;
-            if (snap_route & zr_route) ds_zr_tri_mute_until_ms = now_ms + 300u;
-            haptics_start_fuse_attach_locked(gs->fuse_heavy, side, now_ns);
-            static int logged_fuse_attach_snap;
-            if (logged_fuse_attach_snap < 24) {
-                logged_fuse_attach_snap++;
-                rt_log("input: DualSense Fuse attach IMPACT_PULSE (target=%d, heavy=%d, level %.2f, 100ms) + VCM Zonai thump",
-                       gs->fuse_target, gs->fuse_heavy, snap_lvl);
-            }
-        }
-
-        int fuse_aim = (pstate & INPUT_PLAYER_FUSE_AIM) != 0 && !(gev & INPUT_EVENT_FUSE_ATTACH);
-        if (fuse_aim && fuse_aim_route != 0) {
-            float fuse_lvl = fminf(1.0f, 0.55f * scale);
-            for (int s = 0; s < 2; s++) {
-                if (!(fuse_aim_route >> s & 1u)) continue;
-                want_id[s] = RENHDRUM_TRIG_TWO_STAGE;
-                want_lvl[s] = fuse_lvl;
-            }
-            if (fuse_aim_route & zl_route) ds_zl_tri_mute_until_ms = now_ms + 250u;
-            else ds_zr_tri_mute_until_ms = now_ms + 250u;
-            if (!ds_fuse_aim_active) {
-                ds_fuse_aim_active = 1;
-                static int logged_fuse_aim;
-                if (logged_fuse_aim < 20) {
-                    logged_fuse_aim++;
-                    rt_log("input: DualSense Fuse targeting TWO_STAGE engaged (level %.2f)", fuse_lvl);
-                }
-            }
-        } else if (ds_fuse_aim_active) {
-            ds_fuse_aim_active = 0;
-            if (!(gev & INPUT_EVENT_FUSE_ATTACH)) {
-                for (int s = 0; s < 2; s++) {
-                    if (!(fuse_aim_route >> s & 1u) || !ds_preset[s] || ds_pulse_until_ms[s]) continue;
-                    ds_preset_force_off(ds_preset[s], now_ms);
-                    ds_preset_id_sent[s] = RENHDRUM_TRIG_OFF;
-                    ds_preset_lvl_milli[s] = 0;
-                    ds_preset_set_ms[s] = now_ms;
-                }
-                static int logged_fuse_cancel;
-                if (logged_fuse_cancel < 20) {
-                    logged_fuse_cancel++;
-                    rt_log("input: DualSense Fuse canceled -> OFF");
-                }
-            }
-        }
-    }
-    for (int s = 0; s < 2; s++) {
-        if (!ds_preset[s]) continue;
-        int s_in_pulse = ds_pulse_until_ms[s] && (int32_t)(ds_pulse_until_ms[s] - now_ms) > 0;
-        if (s_in_pulse) continue;
-        int milli = want_lvl[s] > 0.0f ? (int)(want_lvl[s] * 1000.0f + 0.5f) : 0;
-        uint32_t elapsed = now_ms - ds_preset_set_ms[s];
-        if (want_id[s] == RENHDRUM_TRIG_TENSION || want_id[s] == RENHDRUM_TRIG_HEAVY_LOAD) {
-            rh.trigger_preset_set(ds_preset[s], want_id[s], want_lvl[s], now_ms);
-            ds_preset_id_sent[s] = want_id[s];
-            ds_preset_lvl_milli[s] = milli;
-            ds_preset_set_ms[s] = now_ms;
-        } else if (want_id[s] == RENHDRUM_TRIG_OFF && ds_preset_id_sent[s] != RENHDRUM_TRIG_OFF) {
-            ds_preset_force_off(ds_preset[s], now_ms);
-            ds_preset_id_sent[s] = RENHDRUM_TRIG_OFF;
-            ds_preset_lvl_milli[s] = 0;
-            ds_preset_set_ms[s] = now_ms;
-        } else if (want_id[s] != ds_preset_id_sent[s] || milli != ds_preset_lvl_milli[s] ||
-                   (want_id[s] != RENHDRUM_TRIG_OFF && elapsed >= 200u)) {
-            rh.trigger_preset_set(ds_preset[s], want_id[s], want_lvl[s], now_ms);
-            ds_preset_id_sent[s] = want_id[s];
-            ds_preset_lvl_milli[s] = milli;
-            ds_preset_set_ms[s] = now_ms;
-        }
-    }
-}
-
-static uint32_t dualsense_triggers_step(uint64_t now_ns) {
-    if (!pad || !pad_ds5) return 0;
-    InputGameplayState gs;
-    input_gameplay_state(&gs);
-    uint32_t gev = input_take_gameplay_events();
-    int nonplay = dualsense_in_nonplay(&gs);
-    int entered_nonplay = nonplay && !ds_was_nonplay;
-    ds_was_nonplay = nonplay;
-    if (nonplay) gev = 0;
-    if (!ds_tri[0] && !ds_tri[1] && !ds_preset[0] && !ds_preset[1]) {
-        if (gev & INPUT_EVENT_BOW_BREAK) haptics_start_shatter_burst_locked(1, now_ns);
-        else if (gev & INPUT_EVENT_SHIELD_BREAK) haptics_start_shatter_burst_locked(0, now_ns);
-        else if (gev & INPUT_EVENT_FUSE_ATTACH)
-            haptics_start_fuse_attach_locked(gs.fuse_heavy,
-                                             gs.fuse_target == INPUT_FUSE_TARGET_SHIELD  ? 0
-                                             : gs.fuse_target == INPUT_FUSE_TARGET_ARROW ? 1
-                                                                                         : -1,
-                                             now_ns);
-        else if (gev & INPUT_EVENT_BOW_FIRE)
-            haptics_start_bow_shot_locked(gs.bow_arrows > 0 ? gs.bow_arrows : 1, 1, now_ns);
-        return gs.flags;
-    }
-    uint32_t now_ms = (uint32_t)(now_ns / 1000000ull);
-    int raw[2] = {SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER),
-                  SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)};
-    uint8_t depth[2];
-    float raw_unit[2];
-    for (int s = 0; s < 2; s++) {
-        int a = raw[s] < 0 ? 0 : raw[s] > 32767 ? 32767 : raw[s];
-        depth[s] = (uint8_t)(a * 255 / 32767);
-        raw_unit[s] = (float)a / 32767.0f;
-    }
-    if (ds_preset[0] || ds_preset[1]) {
-        dualsense_feed_presets(now_ms, now_ns, depth, raw_unit, &gs, gev, nonplay, entered_nonplay);
-    } else {
-        if (gev & INPUT_EVENT_BOW_BREAK) haptics_start_shatter_burst_locked(1, now_ns);
-        else if (gev & INPUT_EVENT_SHIELD_BREAK) haptics_start_shatter_burst_locked(0, now_ns);
-        else if (gev & INPUT_EVENT_FUSE_ATTACH)
-            haptics_start_fuse_attach_locked(gs.fuse_heavy,
-                                             gs.fuse_target == INPUT_FUSE_TARGET_SHIELD  ? 0
-                                             : gs.fuse_target == INPUT_FUSE_TARGET_ARROW ? 1
-                                                                                         : -1,
-                                             now_ns);
-        else if (gev & INPUT_EVENT_BOW_FIRE)
-            haptics_start_bow_shot_locked(gs.bow_arrows > 0 ? gs.bow_arrows : 1, 1, now_ns);
-    }
-
-    int btn_action = 0;
-    if (!nonplay && (ds_tri[0] || ds_tri[1])) {
-        static const SDL_GamepadButton action_buttons[] = {
-            SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH,
-            SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
-            SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN,
-            SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
-        };
-        for (size_t i = 0; !btn_action && i < sizeof action_buttons / sizeof *action_buttons; i++)
-            btn_action = SDL_GetGamepadButton(pad, action_buttons[i]);
-    }
-
-    int mute_zl_tri = 0, mute_zr_tri = 0;
-    if (ds_zl_tri_mute_until_ms) {
-        if ((int32_t)(ds_zl_tri_mute_until_ms - now_ms) > 0) mute_zl_tri = 1;
-        else ds_zl_tri_mute_until_ms = 0;
-    }
-    if (ds_zr_tri_mute_until_ms) {
-        if ((int32_t)(ds_zr_tri_mute_until_ms - now_ms) > 0) mute_zr_tri = 1;
-        else ds_zr_tri_mute_until_ms = 0;
-    }
-    unsigned zr_route = ds_trig_route(B_ZR);
-    unsigned zl_route = ds_trig_route(B_ZL) & ~zr_route;
-
-    for (int s = 0; s < 2; s++) {
-        uint8_t tri_eff[DS_EFFECT_BYTES] = {DS_MODE_OFF_BYTE};
-        int tri_changed = 0;
-        int had_tri = ds_tri_valid[s];
-        int skip_tri = !nonplay &&
-                       (((zl_route >> s & 1u) && (mute_zl_tri || ds_preset_active[s] || ds_pulse_until_ms[s])) ||
-                        ((zr_route >> s & 1u) && (mute_zr_tri || ds_preset_active[s] || ds_pulse_until_ms[s])));
-        if (nonplay) {
-            ds_tri_fresh[s] = 0;
-            ds_tri_valid[s] = 0;
-            memcpy(ds_tri_last[s], DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-        } else if (skip_tri) {
-            ds_tri_fresh[s] = 0;
-            if (ds_tri_valid[s]) {
-                ds_tri_valid[s] = 0;
-                memcpy(ds_tri_last[s], DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-                tri_changed = 1;
-            }
-        } else if (ds_tri[s] && rh.tri_trigger_update) {
-            if ((btn_action || depth[1 - s] > 12) && rh.tri_trigger_note_action)
-                rh.tri_trigger_note_action(ds_tri[s], now_ms);
-            int fresh = ds_tri_fresh[s];
-            ds_tri_fresh[s] = 0;
-            if (rh.tri_trigger_update(ds_tri[s], now_ms, depth[s],
-                                      ds_tri_sample[s][0], ds_tri_sample[s][1],
-                                      ds_tri_sample[s][2], ds_tri_sample[s][3], fresh != 0, tri_eff) == 1) {
-                memcpy(ds_tri_last[s], tri_eff, DS_EFFECT_BYTES);
-                ds_tri_valid[s] = tri_eff[0] != DS_MODE_OFF_BYTE;
-                tri_changed = 1;
-            }
-        }
-        uint8_t p11[DS_EFFECT_BYTES] = {DS_MODE_OFF_BYTE};
-        int pt = 0;
-        int was_preset_active = ds_preset_active[s];
-        int was_in_pulse = ds_pulse_until_ms[s] != 0;
-        int in_pulse = was_in_pulse && (int32_t)(ds_pulse_until_ms[s] - now_ms) > 0;
-        if (ds_preset[s] && rh.trigger_preset_tick) {
-            pt = rh.trigger_preset_tick(ds_preset[s], now_ms, p11) == 1 ? 1 : 0;
-            if (pt) {
-                ds_preset_active[s] = p11[0] != DS_MODE_OFF_BYTE;
-                if (ds_preset_active[s]) memcpy(ds_preset_last[s], p11, DS_EFFECT_BYTES);
-            }
-        }
-        uint8_t out11[DS_EFFECT_BYTES];
-        int send = 0;
-        if (nonplay) {
-            ds_preset_active[s] = 0;
-            memcpy(ds_preset_last[s], DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-            if (entered_nonplay || was_preset_active || had_tri || pt) {
-                memcpy(out11, DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-                send = 1;
-            }
-        } else if (ds_preset[s]) {
-            if (in_pulse) {
-                if (pt) memcpy(out11, p11, DS_EFFECT_BYTES), send = 1;
-            } else if (ds_preset_active[s]) {
-                if (pt) memcpy(out11, p11, DS_EFFECT_BYTES), send = 1;
-            } else if (was_preset_active && !ds_preset_active[s]) {
-                memcpy(out11, ds_tri_valid[s] ? ds_tri_last[s] : DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-                send = 1;
-            } else if (ds_tri_valid[s]) {
-                if (tri_changed) memcpy(out11, tri_eff, DS_EFFECT_BYTES), send = 1;
-            } else if (pt) {
-                memcpy(out11, p11, DS_EFFECT_BYTES);
-                send = 1;
-            } else if (tri_changed) {
-                memcpy(out11, DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-                send = 1;
-            }
-            if (was_in_pulse && !in_pulse) {
-                int force_off_done = (ds_pulse_kind[s] == DS_PULSE_SHATTER_OFF ||
-                                      ds_pulse_kind[s] == DS_PULSE_BOW_FIRE ||
-                                      ds_pulse_kind[s] == DS_PULSE_FUSE_ATTACH);
-                ds_pulse_until_ms[s] = 0;
-                ds_pulse_kind[s] = DS_PULSE_NONE;
-                if (force_off_done) {
-                    ds_preset_force_off(ds_preset[s], now_ms);
-                    ds_preset_active[s] = 0;
-                    ds_preset_id_sent[s] = RENHDRUM_TRIG_OFF;
-                    ds_preset_lvl_milli[s] = 0;
-                    ds_preset_set_ms[s] = now_ms;
-                    memcpy(out11, DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-                    send = 1;
-                } else if (!send) {
-                    memcpy(out11, ds_preset_active[s] ? ds_preset_last[s]
-                                  : ds_tri_valid[s]   ? ds_tri_last[s]
-                                                      : DS_OFF_EFFECT11,
-                           DS_EFFECT_BYTES);
-                    send = 1;
-                }
-            }
-        } else if (tri_changed) {
-            memcpy(out11, tri_eff, DS_EFFECT_BYTES);
-            send = 1;
-        }
-        if (send) dualsense_send_trigger_effect(s, out11, now_ns);
-    }
-    return gs.flags;
-}
-
-static void dualsense_sync_hd_haptics(void) {
-    if (!dualsense_dsp) return;
-    if (!ds_is_bt) {
-        if (rh_ds_hd_haptics && ds_audio_stream && !ds_speaker_on) {
-            plat_mutex_lock(&dsp_lock);
-            if (dualsense_dsp && rh.dualsense_dsp_set_speaker)
-                rh.dualsense_dsp_set_speaker(dualsense_dsp, RENHDRUM_HD_HAPTICS_SPEAKER_PERCENT);
-            plat_mutex_unlock(&dsp_lock);
-            if (pad && rh.hd_haptics_speaker_block) {
-                uint8_t blk[RENHDRUM_DS5_EFFECTS_SIZE];
-                if (rh.hd_haptics_speaker_block(1, blk) == RENHDRUM_OK)
-                    SDL_SendGamepadEffect(pad, blk, sizeof blk);
-            }
-            ds_speaker_on = 1;
-            rt_log("input: DualSense HD Haptics speaker on (%d%%)", RENHDRUM_HD_HAPTICS_SPEAKER_PERCENT);
-        } else if (!rh_ds_hd_haptics && ds_speaker_on) {
-            plat_mutex_lock(&dsp_lock);
-            if (dualsense_dsp && rh.dualsense_dsp_set_speaker)
-                rh.dualsense_dsp_set_speaker(dualsense_dsp, 0);
-            plat_mutex_unlock(&dsp_lock);
-            if (pad && rh.hd_haptics_speaker_block) {
-                uint8_t blk[RENHDRUM_DS5_EFFECTS_SIZE];
-                if (rh.hd_haptics_speaker_block(0, blk) == RENHDRUM_OK)
-                    SDL_SendGamepadEffect(pad, blk, sizeof blk);
-            }
-            ds_speaker_on = 0;
-            rt_log("input: DualSense HD Haptics speaker off");
-        }
-    } else {
-        int want36 = rh_ds_hd_haptics && rh.dualsense_dsp_build_bt36_report != NULL;
-        ds_bt_report36 = want36;
-        plat_mutex_lock(&dsp_lock);
-        if (dualsense_dsp && rh.dualsense_dsp_set_speaker)
-            rh.dualsense_dsp_set_speaker(dualsense_dsp, want36 ? RENHDRUM_HD_HAPTICS_SPEAKER_PERCENT : 0);
-        plat_mutex_unlock(&dsp_lock);
-        if (want36 && (ds_bt_effect_set[0] || ds_bt_effect_set[1])) {
-            ds_bt_trigger_dirty = 1;
-            plat_xchg32(&haptics_work, 1);
-        }
-    }
-}
-
-static void SDLCALL dualsense_audio_cb(void *userdata, SDL_AudioStream *stream, int additional_amount, int total_amount) {
-    (void)userdata;
-    (void)total_amount;
-    if (additional_amount <= 0) return;
-    const int frame_bytes = 4 * (int)sizeof(float);
-    int frames_needed = additional_amount / frame_bytes;
-    if (frames_needed <= 0) return;
-    float buf[512 * 4];
-    while (frames_needed > 0) {
-        int chunk = frames_needed > 512 ? 512 : frames_needed;
-        plat_mutex_lock(&dsp_lock);
-        int32_t rc = dualsense_dsp && rh.dualsense_dsp_fill_f32
-                         ? rh.dualsense_dsp_fill_f32(dualsense_dsp, buf, (size_t)chunk)
-                         : RENHDRUM_ERR_NULL_PTR;
-        plat_mutex_unlock(&dsp_lock);
-        if (rc != RENHDRUM_OK) memset(buf, 0, (size_t)chunk * 4 * sizeof(float));
-        SDL_PutAudioStreamData(stream, buf, chunk * frame_bytes);
-        frames_needed -= chunk;
-    }
-}
-
-static int dualsense_try_open_audio(void) {
-    if (ds_audio_stream) return 1;
-    if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)) {
-        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-            rt_log("input: SDL audio init for DualSense haptics failed (%s)", SDL_GetError());
-            return 0;
-        }
-        ds_init_audio = 1;
-    }
-    SDL_PumpEvents();   // ensures hot-plugged USB DualSense audio endpoints are registered by SDL3 WASAPI
-    int count = 0;
-    SDL_AudioDeviceID *devs = SDL_GetAudioPlaybackDevices(&count);
-    if (!devs) return 0;
-    SDL_AudioDeviceID target_dev = 0;
-    for (int i = 0; i < count; i++) {
-        const char *name = SDL_GetAudioDeviceName(devs[i]);
-        if (!name) continue;
-        if (strstr(name, "DualSense") != NULL || strstr(name, "Wireless Controller") != NULL) {
-            SDL_AudioSpec spec;
-            memset(&spec, 0, sizeof spec);
-            if (SDL_GetAudioDeviceFormat(devs[i], &spec, NULL) && spec.channels >= 4) {
-                target_dev = devs[i];
-                break;
-            }
-        }
-    }
-    SDL_free(devs);
-    if (!target_dev) return 0;
-    SDL_AudioSpec desired;
-    memset(&desired, 0, sizeof desired);
-    desired.format = SDL_AUDIO_F32;
-    desired.channels = 4;
-    desired.freq = 48000;
-    ds_audio_stream = SDL_OpenAudioDeviceStream(target_dev, &desired, dualsense_audio_cb, NULL);
-    if (!ds_audio_stream) {
-        rt_log("input: failed to open DualSense 4-channel audio stream (%s)", SDL_GetError());
-        return 0;
-    }
-    SDL_ResumeAudioStreamDevice(ds_audio_stream);
-    rt_log("input: DualSense 48 kHz 4-channel USB audio haptics stream active");
-    dualsense_sync_hd_haptics();
-    return 1;
-}
-
-static void dualsense_maintain_audio(uint64_t now_ns) {
-    if (!dualsense_dsp || ds_is_bt || ds_audio_stream || ds_audio_tries >= 10) return;
-    if (ds_audio_last_try_ns && now_ns - ds_audio_last_try_ns < 2000000000ull) return;
-    ds_audio_last_try_ns = now_ns;
-    ds_audio_tries++;
-    if (dualsense_try_open_audio() && pad) SDL_RumbleGamepad(pad, 0, 0, 0);
-}
-
-static int dualsense_build_bt_trigger_state(uint8_t out47[RENHDRUM_DS5_EFFECTS_SIZE]) {
-    if ((!ds_bt_effect_set[0] && !ds_bt_effect_set[1]) || !rh.hd_haptics_trigger_block) return 0;
-    memset(out47, 0, RENHDRUM_DS5_EFFECTS_SIZE);
-    int any = 0;
-    for (int s = 0; s < 2; s++) {
-        if (!ds_bt_effect_set[s]) continue;
-        uint8_t one[RENHDRUM_DS5_EFFECTS_SIZE];
-        if (rh.hd_haptics_trigger_block(s, ds_bt_effect[s], one) == RENHDRUM_OK) {
-            for (size_t k = 0; k < RENHDRUM_DS5_EFFECTS_SIZE; k++) out47[k] |= one[k];
-            any = 1;
-        }
-    }
-    return any;
-}
-
-static void dualsense_bt_tick(uint64_t now_ns) {
-    if (!dualsense_dsp || !ds_is_bt || !pad || !ds_hid) return;
-    if (now_ns < ds_bt_next_ns) return;
-    if (!ds_bt_next_ns || now_ns - ds_bt_next_ns > 100000000ull)
-        ds_bt_next_ns = now_ns + RENHDRUM_DS5_BT_PERIOD_NS;
-    else
-        ds_bt_next_ns += RENHDRUM_DS5_BT_PERIOD_NS;
-
-    if (ds_bt_report36 && rh.dualsense_dsp_build_bt36_report) {
-        uint8_t report398[RENHDRUM_DS5_BT36_REPORT_SIZE];
-        uint8_t state47[RENHDRUM_DS5_EFFECTS_SIZE];
-        int have_state = dualsense_build_bt_trigger_state(state47);
-        plat_mutex_lock(&dsp_lock);
-        int32_t rc = rh.dualsense_dsp_build_bt36_report(dualsense_dsp, have_state ? state47 : NULL, 0, report398);
-        plat_mutex_unlock(&dsp_lock);
-        if (rc == 1) {
-            ds_bt_last_active_ns = now_ns;
-            ds_bt_trigger_dirty = 0;
-            if (SDL_hid_write(ds_hid, report398, sizeof report398) < 0) {
-                static volatile int32_t warned36;
-                if (!plat_xchg32(&warned36, 1)) rt_log("input: DualSense report 0x36 write failed (%s)", SDL_GetError());
-            }
-        } else if (rc == 0 && ds_bt_trigger_dirty && have_state) {
-            ds_bt_trigger_dirty = 0;
-            SDL_SendGamepadEffect(pad, state47, sizeof state47);
-        }
-        return;
-    }
-
-    uint8_t report142[RENHDRUM_DS5_BT_REPORT_SIZE];
-    plat_mutex_lock(&dsp_lock);
-    int32_t rc = rh.dualsense_dsp_build_bt_report(dualsense_dsp, RENHDRUM_DS5_BT_BUFFER_LENGTH_DEFAULT, report142);
-    plat_mutex_unlock(&dsp_lock);
-    if (rc == 1) ds_bt_last_active_ns = now_ns;
-    if (ds_bt_last_active_ns && now_ns - ds_bt_last_active_ns < 2000000000ull) {
-        if (SDL_hid_write(ds_hid, report142, sizeof report142) < 0) {
-            static volatile int32_t warned32;
-            if (!plat_xchg32(&warned32, 1)) rt_log("input: DualSense report 0x32 write failed (%s)", SDL_GetError());
-        }
-    }
-}
-
-static SDL_hid_device *dualsense_open_hid(SDL_Joystick *joy, uint16_t vid, uint16_t pid) {
-    const char *path = SDL_GetJoystickPath(joy);
-    SDL_hid_device *d = path && *path ? SDL_hid_open_path(path) : NULL;
-    if (!d) {
-        SDL_hid_device_info *list = SDL_hid_enumerate(vid, pid);
-        for (SDL_hid_device_info *it = list; it && !d; it = it->next)
-            if (it->bus_type == SDL_HID_API_BUS_BLUETOOTH && it->path) d = SDL_hid_open_path(it->path);
-        SDL_hid_free_enumeration(list);
-    }
-    return d;
-}
-
-static int switch_pkt_silent(const uint8_t p[10]) {
-    return p[2] == 0x00 && p[3] == 0x01 && p[4] == 0x40 && p[5] == 0x40 &&
-           p[6] == 0x00 && p[7] == 0x01 && p[8] == 0x40 && p[9] == 0x40;
-}
-
-static void switch_hd_tick(uint64_t now_ns) {
-    if (!renhdrum_engine || !pad) return;
-    uint8_t packet10[10];
-    int send = 0;
-    if (rh.engine_tick(renhdrum_engine, (int64_t)(now_ns / 1000u), packet10) == 1) {
-        send = 1;
-        if (switch_pkt_silent(packet10)) {
-            switch_has_pkt = 0;
-        } else {
-            memcpy(switch_last_pkt, packet10, sizeof packet10);
-            switch_has_pkt = 1;
-        }
-    } else if (!switch_is_bt && switch_has_pkt && (hd_active_side[0] || hd_active_side[1]) &&
-               now_ns - switch_last_send_ns >= 40000000ull) {
-        memcpy(packet10, switch_last_pkt, sizeof packet10);
-        send = 1;
-    }
-    if (send) {
-        SDL_Joystick *joy = SDL_GetGamepadJoystick(pad);
-        if (joy && SDL_SendJoystickEffect(joy, packet10, sizeof packet10))
-            switch_last_send_ns = now_ns;
-    }
-}
-
-static void pro2_send_silent(RenHdcPro2 *h, SDL_Gamepad *target_pad, int count) {
-    if (!h || !target_pad || !SDL_GamepadConnected(target_pad) || !rh.pro2_silent_report) return;
-    SDL_Joystick *joy = SDL_GetGamepadJoystick(target_pad);
-    if (!joy) return;
-    uint8_t pkt[RENHDRUM_PRO2_REPORT_SIZE];
-    for (int i = 0; i < count; i++) {
-        if (rh.pro2_silent_report(h, pkt) == RENHDRUM_OK)
-            SDL_SendJoystickEffect(joy, pkt, sizeof pkt);
-    }
-}
-
-static void pro2_hd_tick(uint64_t now_ns) {
-    if (!pro2_engine || !pad || !rh.pro2_build_report) return;
-    uint8_t pkt[RENHDRUM_PRO2_REPORT_SIZE];
-    if (rh.pro2_build_report(pro2_engine, (int64_t)(now_ns / 1000u), pkt) == 1) {
-        SDL_Joystick *joy = SDL_GetGamepadJoystick(pad);
-        if (joy && SDL_SendJoystickEffect(joy, pkt, sizeof pkt)) {
-            pro2_fails = 0;
-        } else if (++pro2_fails >= 100) {
-            rt_log("input: Switch 2 Pro Controller HD Rumble 2 writes failed (%s); falling back to standard rumble",
-                   SDL_GetError());
-            rh.pro2_destroy(pro2_engine);
-            pro2_engine = NULL;
-            pro2_last_push_ns = 0;
-            pro2_fails = 0;
-            plat_xchg32(&hd_pad_kind, HD_PAD_NONE);
-        }
-    }
-}
-
-static void xbox_hd_tick(uint64_t now_ns) {
-    if (!xbox_rumble || !pad || !rh.xbox_rumble_tick) return;
-    uint16_t motors[4];
-    if (rh.xbox_rumble_tick(xbox_rumble, (int64_t)(now_ns / 1000u), motors) == 1) {
-        if (!SDL_RumbleGamepad(pad, motors[0], motors[1], 2000) && rh.xbox_rumble_resend)
-            rh.xbox_rumble_resend(xbox_rumble);
-        uint16_t lt = rh_xbox_trig ? motors[2] : 0, rt = rh_xbox_trig ? motors[3] : 0;
-        SDL_RumbleGamepadTriggers(pad, lt, rt, 200);
-    }
-}
-
-static void steam_grip_mode_off(SDL_hid_device *hid, uint8_t format) {
-    if (!hid) return;
-    if (rh.valve_grip_mode_off) {
-        uint8_t reports[RENHDRUM_VALVE_GRIP_MODE_REPORTS_SIZE];
-        const uint8_t fmts[2] = {format, 0};
-        for (int f = 0; f < 2; f++) {
-            if (rh.valve_grip_mode_off(fmts[f], reports) == RENHDRUM_VALVE_GRIP_MODE_REPORT_COUNT) {
-                SDL_hid_write(hid, reports, RENHDRUM_VALVE_GRIP_MODE_REPORT_SIZE);
-                SDL_hid_write(hid, reports + RENHDRUM_VALVE_GRIP_MODE_REPORT_SIZE, RENHDRUM_VALVE_GRIP_MODE_REPORT_SIZE);
-            }
-        }
-        return;
-    }
-    static const uint8_t channels[2] = {2, 5};
-    const uint8_t fmts[2] = {format, 0};
-    for (int f = 0; f < 2; f++)
-        for (int i = 0; i < 2; i++) {
-            uint8_t r[4] = {0x86, 1, channels[i], fmts[f]};
-            SDL_hid_write(hid, r, sizeof r);
-        }
-}
-
-static void steam_grip_tick(uint64_t now_ns) {
-    if (!steam_dsp || !steam_hid || !rh.valve_grip_build_report || !steam_period_ns) return;
-    if (now_ns < steam_next_ns) return;
-    if (!steam_next_ns || now_ns - steam_next_ns > 100000000ull) {
-        steam_next_ns = now_ns + steam_period_ns;
-        steam_stalled = 1;
-    } else {
-        steam_next_ns += steam_period_ns;
-    }
-    uint8_t report[RENHDRUM_VALVE_GRIP_REPORT_SIZE];
-    uint8_t mode_reports[RENHDRUM_VALVE_GRIP_MODE_REPORTS_SIZE];
-    int32_t mode_count = 0;
-    plat_mutex_lock(&dsp_lock);
-    int32_t rc = rh.valve_grip_build_report(steam_dsp, steam_format, report);
-    if (rc >= 0 && rh.valve_grip_mode_tick)
-        mode_count = rh.valve_grip_mode_tick(steam_dsp, steam_format, now_ns, steam_stalled != 0, mode_reports);
-    plat_mutex_unlock(&dsp_lock);
-    if (rc < 0) return;
-
-    steam_stalled = 0;
-    if (mode_count == RENHDRUM_VALVE_GRIP_MODE_REPORT_COUNT) {
-        for (int i = 0; i < mode_count; i++) {
-            if (SDL_hid_write(steam_hid, mode_reports + i * RENHDRUM_VALVE_GRIP_MODE_REPORT_SIZE,
-                              RENHDRUM_VALVE_GRIP_MODE_REPORT_SIZE) < 0) {
-                steam_stalled = 1;
-                steam_fails++;
-            } else {
-                steam_fails = 0;
-            }
-        }
-    }
-    if (rc == 1 || rc == RENHDRUM_VALVE_GRIP_SKIP) steam_last_active_ns = now_ns;
-    if (rc != RENHDRUM_VALVE_GRIP_SKIP && steam_last_active_ns && now_ns - steam_last_active_ns < 100000000ull) {
-        uint64_t t0 = plat_now_ns();
-        int w = SDL_hid_write(steam_hid, report, sizeof report);
-        uint64_t t1 = plat_now_ns();
-        if (w < 0) {
-            steam_stalled = 1;
-            steam_fails++;
-        } else {
-            steam_fails = 0;
-            if (t1 - t0 > steam_period_ns) steam_stalled = 1;
-        }
-    }
-    if (steam_fails >= 100) {
-        rt_log("input: Steam Controller (2026) grip HID write failed (%s); falling back to standard rumble", SDL_GetError());
-        plat_mutex_lock(&dsp_lock);
-        RenHdcDualSenseDsp *d = steam_dsp;
-        steam_dsp = NULL;
-        plat_mutex_unlock(&dsp_lock);
-        rh.dualsense_dsp_destroy(d);
-        steam_grip_mode_off(steam_hid, steam_format);
-        SDL_hid_close(steam_hid);
-        steam_hid = NULL;
-        steam_format = 0;
-        steam_period_ns = 0;
-        steam_next_ns = 0;
-        steam_last_active_ns = 0;
-        steam_fails = 0;
-        steam_stalled = 0;
-        plat_xchg32(&hd_pad_kind, HD_PAD_NONE);
-    }
-}
-
-static void haptics_main(void *arg) {
-    (void)arg;
-    for (;;) {
-        if (input_hd_pad_kind() == HD_PAD_NONE) {
-            plat_wait_ns(50000000ull);
-            continue;
-        }
-        if (!plat_cas32(&haptics_work, 0, 0) && cfg_version() == rh_cfg_seen) {
-            plat_wait_ns(10000000ull);
-            continue;
-        }
-        uint64_t wait_ns = 10000000ull;
-        int active = 0;
-        int presets_idle = 0;
-        plat_mutex_lock(&lock);
-        if (pad && SDL_GamepadConnected(pad)) {
-            renhdrum_sync_cfg();
-            uint64_t now = plat_now_ns();
-            int any_engine = dualsense_dsp || pad_ds5 || renhdrum_engine || pro2_engine || xbox_rumble || steam_dsp;
-            if (any_engine) {
-                for (int s = 0; s < 2; s++) {
-                    if (hd_active_side[s] && now - hd_last_push_ns[s] > 250000000ull) {
-                        hd_active_side[s] = 0;
-                        game_hd_sample[s][0] = 0.0f; game_hd_sample[s][1] = 160.0f;
-                        game_hd_sample[s][2] = 0.0f; game_hd_sample[s][3] = 320.0f;
-                        if (pad_ds5) {
-                            ds_tri_sample[s][0] = 0.0f; ds_tri_sample[s][1] = 160.0f;
-                            ds_tri_sample[s][2] = 0.0f; ds_tri_sample[s][3] = 320.0f;
-                            ds_tri_fresh[s] = 1;
-                        }
-                        if (!vcm_burst_kind) {
-                            bool is_right = s == 1;
-                            int64_t now_us = (int64_t)(now / 1000u);
-                            if (dualsense_dsp)
-                                dsp_push_target(dualsense_dsp, s, 0.0f, 160.0f, 0.0f, 320.0f, 0.0f, 160.0f, 0.0f, 320.0f);
-                            if (steam_dsp)
-                                dsp_push_target(steam_dsp, s, 0.0f, 160.0f, 0.0f, 320.0f, 0.0f, 160.0f, 0.0f, 320.0f);
-                            if (renhdrum_engine) {
-                                if (rh.engine_push_half_sample)
-                                    rh.engine_push_half_sample(renhdrum_engine, now_us, is_right, 0.0f, 160.0f, 0.0f, 320.0f);
-                                else
-                                    rh.engine_push_sample(renhdrum_engine, now_us, 0.0f, 160.0f, 0.0f, 320.0f, 0.0f, 160.0f, 0.0f, 320.0f);
-                            }
-                            if (pro2_engine && rh.pro2_push_half_sample)
-                                rh.pro2_push_half_sample(pro2_engine, now_us, is_right, 0.0f, 80.0f, 0.0f, 160.0f);
-                            if (xbox_rumble && rh.xbox_rumble_push_half_sample)
-                                rh.xbox_rumble_push_half_sample(xbox_rumble, now_us, is_right, 0.0f, 160.0f, 0.0f, 320.0f);
-                        }
-                    }
-                }
-                uint32_t gs_flags = 0;
-                if (pad_ds5) {
-                    gs_flags = dualsense_triggers_step(now);
-                } else {
-                    InputGameplayState gs;
-                    input_gameplay_state(&gs);
-                    gs_flags = gs.flags;
-                    uint32_t gev = dualsense_in_nonplay(&gs) ? (input_take_gameplay_events(), 0u) : input_take_gameplay_events();
-                    if (gev & INPUT_EVENT_BOW_BREAK) haptics_start_shatter_burst_locked(1, now);
-                    else if (gev & INPUT_EVENT_SHIELD_BREAK) haptics_start_shatter_burst_locked(0, now);
-                    else if (gev & INPUT_EVENT_FUSE_ATTACH)
-                        haptics_start_fuse_attach_locked(gs.fuse_heavy,
-                                                         gs.fuse_target == INPUT_FUSE_TARGET_SHIELD  ? 0
-                                                         : gs.fuse_target == INPUT_FUSE_TARGET_ARROW ? 1
-                                                                                                     : -1,
-                                                         now);
-                    else if (gev & INPUT_EVENT_BOW_FIRE)
-                        haptics_start_bow_shot_locked(gs.bow_arrows > 0 ? gs.bow_arrows : 1, 1, now);
-                }
-                if (vcm_burst_kind) haptics_step_burst_locked(now);
-                if (dualsense_dsp) {
-                    if (ds_is_bt) dualsense_bt_tick(now);
-                    else dualsense_maintain_audio(now);
-                }
-                if (renhdrum_engine) switch_hd_tick(now);
-                if (pro2_engine) pro2_hd_tick(now);
-                if (xbox_rumble) xbox_hd_tick(now);
-                if (steam_dsp) steam_grip_tick(now);
-
-                int usb_retry = dualsense_dsp && !ds_is_bt && !ds_audio_stream && ds_audio_tries < 10;
-                int state_active = (gs_flags & (INPUT_PLAYER_BOW_HAND | INPUT_PLAYER_BOW_DRAWN | INPUT_PLAYER_BOW_USING |
-                                                INPUT_PLAYER_BOW_CHARGING | INPUT_PLAYER_SHIELD_GUARD |
-                                                INPUT_PLAYER_SHIELD_IMPACT | INPUT_PLAYER_SHIELD_SURF |
-                                                INPUT_PLAYER_ABILITY | INPUT_PLAYER_FUSE_AIM)) != 0;
-                int fast = vcm_burst_kind || hd_active_side[0] || hd_active_side[1] || ds_tri_valid[0] || ds_tri_valid[1] ||
-                           ds_preset_active[0] || ds_preset_active[1] || ds_pulse_until_ms[0] || ds_pulse_until_ms[1] ||
-                           state_active ||
-                           (ds_is_bt && ((ds_bt_last_active_ns && now - ds_bt_last_active_ns < 2000000000ull) ||
-                                         ds_bt_trigger_dirty)) ||
-                           (pro2_engine && pro2_last_push_ns && now - pro2_last_push_ns < 2100000000ull) ||
-                           (steam_last_active_ns && now - steam_last_active_ns < 100000000ull) ||
-                           usb_retry;
-                presets_idle = !fast && pad_ds5 && (ds_preset[0] != NULL || ds_preset[1] != NULL);
-                active = fast || presets_idle;
-                if (fast)
-                    wait_ns = steam_dsp && steam_period_ns == RENHDRUM_VALVE_GRIP_PERIOD_NS_8K ? 2000000ull : 4000000ull;
-                else if (presets_idle)
-                    wait_ns = 20000000ull;   // 20 ms light poll keeps 500 ms TTL & menu release responsive at ~0% CPU
-            }
-        }
-        if (!active) plat_xchg32(&haptics_work, 0);
-        plat_mutex_unlock(&lock);
-        plat_wait_ns(wait_ns);
-    }
-}
-
-static void haptics_thread_start(void) {
-    if (haptics_thread) return;
-    if (plat_thread_spawn(haptics_main, NULL, "haptics", 0)) haptics_thread = 1;
-}
-
-static void renhdrum_close_pad(SDL_Gamepad *closing_pad) {
-    for (int s = 0; s < 2; s++) {
-        if (ds_tri[s] && rh.tri_trigger_destroy) rh.tri_trigger_destroy(ds_tri[s]);
-        ds_tri[s] = NULL;
-        ds_tri_valid[s] = 0;
-        ds_tri_fresh[s] = 0;
-        memset(ds_tri_sample[s], 0, sizeof ds_tri_sample[s]);
-        memcpy(ds_tri_last[s], DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-        if (ds_preset[s] && rh.trigger_preset_destroy) rh.trigger_preset_destroy(ds_preset[s]);
-        ds_preset[s] = NULL;
-        ds_preset_active[s] = 0;
-        ds_preset_id_sent[s] = 0;
-        ds_preset_lvl_milli[s] = 0;
-        ds_preset_set_ms[s] = 0;
-        ds_pulse_until_ms[s] = 0;
-        ds_pulse_kind[s] = DS_PULSE_NONE;
-        memcpy(ds_preset_last[s], DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-        memcpy(ds_bt_effect[s], DS_OFF_EFFECT11, DS_EFFECT_BYTES);
-        game_hd_sample[s][0] = 0.0f; game_hd_sample[s][1] = 160.0f;
-        game_hd_sample[s][2] = 0.0f; game_hd_sample[s][3] = 320.0f;
-    }
-    pad_trig_down[0] = pad_trig_down[1] = 0;
-    ds_bow_active = 0;
-    ds_bow_lvl = 0.0f;
-    ds_bow_scale = 0.0f;
-    ds_was_nonplay = 0;
-    ds_bow_fire_cd_ms = 0;
-    ds_bow_recover_until_ms = 0;
-    ds_fuse_aim_active = 0;
-    ds_fuse_attach_cd_ms = 0;
-    ds_zl_guard_latched = 0;
-    ds_zl_guard_lvl = 0.0f;
-    ds_zl_guard_hp_max = -1;
-    ds_zl_guard_scale = 0.0f;
-    ds_zl_impact_hold_until_ms = 0;
-    ds_parry_pulse_cd_ms = 0;
-    ds_zl_tri_mute_until_ms = 0;
-    ds_zr_tri_mute_until_ms = 0;
-    vcm_burst_kind = VCM_BURST_NONE;
-    vcm_burst_side = -1;
-    vcm_burst_arrows = 1;
-    vcm_burst_heavy = 0;
-    vcm_burst_start_ns = 0;
-    dualsense_release_triggers(closing_pad);
-    if (ds_speaker_on && closing_pad && SDL_GamepadConnected(closing_pad) && rh.hd_haptics_speaker_block) {
-        uint8_t blk[RENHDRUM_DS5_EFFECTS_SIZE];
-        if (rh.hd_haptics_speaker_block(0, blk) == RENHDRUM_OK)
-            SDL_SendGamepadEffect(closing_pad, blk, sizeof blk);
-    }
-    ds_speaker_on = 0;
-    if (ds_audio_stream) {
-        SDL_AudioStream *s = ds_audio_stream;
-        ds_audio_stream = NULL;
-        SDL_PauseAudioStreamDevice(s);
-        SDL_ClearAudioStream(s);
-        SDL_DestroyAudioStream(s);
-    }
-    if (ds_init_audio) {
-        SDL_QuitSubSystem(SDL_INIT_AUDIO);
-        ds_init_audio = 0;
-    }
-    if (dualsense_dsp) {
-        if (ds_hid && closing_pad && SDL_GamepadConnected(closing_pad)) {
-            plat_mutex_lock(&dsp_lock);
-            rh.dualsense_dsp_set_target(dualsense_dsp, 0.0f, 160.0f, 0.0f, 320.0f, 0.0f, 160.0f, 0.0f, 320.0f);
-            if (ds_bt_report36 && rh.dualsense_dsp_build_bt36_report) {
-                uint8_t report398[RENHDRUM_DS5_BT36_REPORT_SIZE];
-                int32_t rc = rh.dualsense_dsp_build_bt36_report(dualsense_dsp, NULL, 0, report398);
-                plat_mutex_unlock(&dsp_lock);
-                if (rc == 1) SDL_hid_write(ds_hid, report398, sizeof report398);
-            } else {
-                uint8_t report142[RENHDRUM_DS5_BT_REPORT_SIZE];
-                int32_t rc = rh.dualsense_dsp_build_bt_report(dualsense_dsp, RENHDRUM_DS5_BT_BUFFER_LENGTH_DEFAULT, report142);
-                plat_mutex_unlock(&dsp_lock);
-                if (rc >= 0) SDL_hid_write(ds_hid, report142, sizeof report142);
-            }
-        }
-        if (ds_hid) {
-            SDL_hid_close(ds_hid);
-            ds_hid = NULL;
-        }
-        plat_mutex_lock(&dsp_lock);
-        RenHdcDualSenseDsp *d = dualsense_dsp;
-        dualsense_dsp = NULL;
-        plat_mutex_unlock(&dsp_lock);
-        rh.dualsense_dsp_destroy(d);
-    }
-    if (renhdrum_engine) {
-        if (closing_pad && SDL_GamepadConnected(closing_pad)) {
-            static const uint8_t neutral10[10] = {0x10, 0x00, 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40};
-            SDL_Joystick *joy = SDL_GetGamepadJoystick(closing_pad);
-            if (joy) SDL_SendJoystickEffect(joy, neutral10, sizeof neutral10);
-        }
-        rh.engine_destroy(renhdrum_engine);
-        renhdrum_engine = NULL;
-    }
-    switch_is_bt = 0;
-    switch_has_pkt = 0;
-    switch_last_send_ns = 0;
-    if (pro2_engine) {
-        pro2_send_silent(pro2_engine, closing_pad, 3);
-        if (rh.pro2_destroy) rh.pro2_destroy(pro2_engine);
-        pro2_engine = NULL;
-    }
-    pro2_last_push_ns = 0;
-    pro2_fails = 0;
-    if (xbox_rumble) {
-        if (closing_pad && SDL_GamepadConnected(closing_pad)) {
-            SDL_RumbleGamepad(closing_pad, 0, 0, 0);
-            SDL_RumbleGamepadTriggers(closing_pad, 0, 0, 0);
-        }
-        if (rh.xbox_rumble_destroy) rh.xbox_rumble_destroy(xbox_rumble);
-        xbox_rumble = NULL;
-    }
-    if (steam_dsp) {
-        plat_mutex_lock(&dsp_lock);
-        RenHdcDualSenseDsp *d = steam_dsp;
-        steam_dsp = NULL;
-        plat_mutex_unlock(&dsp_lock);
-        rh.dualsense_dsp_destroy(d);
-    }
-    if (steam_hid) {
-        if (closing_pad && SDL_GamepadConnected(closing_pad)) steam_grip_mode_off(steam_hid, steam_format);
-        SDL_hid_close(steam_hid);
-        steam_hid = NULL;
-    }
-    pad_ds5 = 0;
-    steam_format = 0;
-    steam_period_ns = 0;
-    steam_next_ns = 0;
-    steam_last_active_ns = 0;
-    steam_fails = 0;
-    steam_stalled = 0;
-    ds_is_bt = 0;
-    ds_bt_report36 = 0;
-    ds_bt_last_active_ns = 0;
-    ds_bt_next_ns = 0;
-    ds_audio_tries = 0;
-    ds_audio_last_try_ns = 0;
-    hd_active_side[0] = hd_active_side[1] = 0;
-    hd_last_push_ns[0] = hd_last_push_ns[1] = 0;
-    plat_xchg32(&haptics_work, 0);
-}
-
-static void renhdrum_open_pad(SDL_Gamepad *opened_pad) {
-    renhdrum_close_pad(NULL);
-    renhdrum_read_cfg();
-    if (!opened_pad || steam_virtual(opened_pad)) {
-        plat_xchg32(&hd_pad_kind, HD_PAD_NONE);
-        return;
-    }
-    SDL_Joystick *joy = SDL_GetGamepadJoystick(opened_pad);
-    if (!joy) {
-        plat_xchg32(&hd_pad_kind, HD_PAD_NONE);
-        return;
-    }
-    uint16_t vid = 0, pid = 0;
-    raw_ids(SDL_GetGamepadID(opened_pad), &vid, &pid);
-    if (!vid && !pid) {
-        vid = SDL_GetJoystickVendor(joy);
-        pid = SDL_GetJoystickProduct(joy);
-    }
-    if (!renhdrum_load()) {
-        plat_xchg32(&hd_pad_kind, HD_PAD_NONE);
-        return;
-    }
-    RenHdcDeviceInfo info = {.struct_size = sizeof(RenHdcDeviceInfo)};
-    int has_info = rh.device_classify && rh.device_classify(vid, pid, &info) >= 0;
-    if (has_info && (info.flags & RENHDRUM_DEVICE_NO_HD_WRITE)) {
-        rt_log("input: %04x:%04x skipped by RenHDrum (%s)", vid, pid,
-               rh.claim_status_text ? rh.claim_status_text(RENHDRUM_CLAIM_NO_HD_WRITE) : "no HD write");
-        plat_xchg32(&hd_pad_kind, HD_PAD_NONE);
-        return;
-    }
-    if (has_info && (info.flags & RENHDRUM_DEVICE_COMBINED_JOYCON)) {
-        rt_log("input: combined virtual Joy-Con pair (%04x:%04x); using standard SDL rumble", vid, pid);
-        plat_xchg32(&hd_pad_kind, HD_PAD_NONE);
-        return;
-    }
-
-    SDL_JoystickConnectionState conn = SDL_GetJoystickConnectionState(joy);
-    bool wireless = conn == SDL_JOYSTICK_CONNECTION_WIRELESS;
-    int family = has_info ? info.family : RENHDRUM_FAMILY_NONE;
-
-    if (family == RENHDRUM_FAMILY_DUALSENSE || family == RENHDRUM_FAMILY_DUALSENSE_EDGE ||
-        (vid == 0x054C && (pid == 0x0CE6 || pid == 0x0DF2))) {
-        pad_ds5 = 1;
-        ds_is_bt = wireless ? 1 : 0;
-        plat_xchg32(&hd_pad_kind, wireless ? HD_PAD_DUALSENSE_BT : HD_PAD_DUALSENSE_USB);
-        haptics_thread_start();
-        uint64_t now = plat_now_ns();
-        if (rh_ds_on) {
-            if (wireless) {
-                ds_hid = dualsense_open_hid(joy, vid, pid);
-                if (!ds_hid)
-                    rt_log("input: Bluetooth DualSense HID device not opened (%s); standard SDL rumble", SDL_GetError());
-            }
-            if (!wireless || ds_hid) {
-                bool crisp = (wireless ? rh_ds_bt_crisp : rh_ds_crisp) != 0;
-                RenHdcDualSenseDsp *dsp = rh.dualsense_dsp_create(rh_ds_vol, crisp);
-                if (dsp) {
-                    plat_mutex_lock(&dsp_lock);
-                    dualsense_dsp = dsp;
-                    plat_mutex_unlock(&dsp_lock);
-                    SDL_RumbleGamepad(opened_pad, 0, 0, 0);
-                    if (ds_is_bt) {
-                        dualsense_sync_hd_haptics();
-                    } else {
-                        dualsense_maintain_audio(now);
-                        if (!ds_audio_stream) plat_xchg32(&haptics_work, 1);
-                    }
-                    rt_log("input: RenHDrum DualSense haptics active (%s, volume %d%%, crisp %s, hd_haptics %s)",
-                           ds_is_bt ? (ds_bt_report36 ? "Bluetooth report 0x36" : "Bluetooth report 0x32")
-                                    : "USB 48 kHz 4-channel VCM",
-                           rh_ds_vol, crisp ? "on" : "off", rh_ds_hd_haptics ? "on" : "off");
-                } else if (ds_hid) {
-                    SDL_hid_close(ds_hid);
-                    ds_hid = NULL;
-                }
-            }
-        } else {
-            rt_log("input: DualSense haptics off (TOTK_DUALSENSE_HAPTICS=off); using standard SDL rumble");
-        }
-        dualsense_sync_triggers(now);
-        dualsense_triggers_step(now);
-    } else if (family == RENHDRUM_FAMILY_SWITCH2 || (vid == RENHDRUM_PRO2_VID && pid == RENHDRUM_PRO2_PID)) {
-        if (!rh.pro2_create || !rh.pro2_destroy || !rh.pro2_push_half_sample ||
-            !rh.pro2_build_report || !rh.pro2_silent_report) {
-            rt_log("input: Switch 2 Pro Controller exports missing in renhdrum; using standard SDL rumble");
-            plat_xchg32(&hd_pad_kind, HD_PAD_NONE);
-            return;
-        }
-        plat_xchg32(&hd_pad_kind, HD_PAD_SWITCH2_USB);
-        haptics_thread_start();
-        if (!rh_hd_on) {
-            rt_log("input: Switch 2 Pro HD Rumble off (TOTK_HD_RUMBLE=0); using standard SDL rumble");
-            return;
-        }
-        RenHdcPro2 *p2 = rh.pro2_create(0);
-        if (!p2) return;
-        uint8_t probe[RENHDRUM_PRO2_REPORT_SIZE];
-        if (rh.pro2_silent_report(p2, probe) != RENHDRUM_OK ||
-            !SDL_SendJoystickEffect(joy, probe, sizeof probe)) {
-            rh.pro2_destroy(p2);
-            rt_log("input: Switch 2 Pro Controller refused raw HD Rumble 2 report (%s); using standard SDL rumble",
-                   SDL_GetError());
-            return;
-        }
-        pro2_engine = p2;
-        pro2_fails = 0;
-        pro2_last_push_ns = 0;
-        SDL_RumbleGamepad(opened_pad, 0, 0, 0);
-        rt_log("input: RenHDrum Switch 2 Pro Controller HD Rumble 2 active (USB)");
-    } else if (family == RENHDRUM_FAMILY_SWITCH1 ||
-               (vid == 0x057E && (pid == 0x2009 || pid == 0x2006 || pid == 0x2007))) {
-        plat_xchg32(&hd_pad_kind, wireless ? HD_PAD_SWITCH_BT : HD_PAD_SWITCH_USB);
-        haptics_thread_start();
-        if (!rh_hd_on) {
-            rt_log("input: Switch HD rumble off (TOTK_HD_RUMBLE=0); using standard SDL rumble");
-            return;
-        }
-        bool is_pro = pid == 0x2009;
-        renhdrum_engine = rh.engine_create(wireless, is_pro);
-        if (!renhdrum_engine) return;
-        switch_is_bt = wireless ? 1 : 0;
-        switch_has_pkt = 0;
-        switch_last_send_ns = 0;
-        RenHdcSettings settings = renhdrum_make_settings();
-        rh.engine_apply_settings(renhdrum_engine, &settings);
-        rt_log("input: RenHDrum Switch HD rumble active (%s, %s)",
-               is_pro ? "Pro Controller" : "Joy-Con", wireless ? "Bluetooth" : "USB");
-    } else if ((family == RENHDRUM_FAMILY_XBOX || vid == 0x045E ||
-                SDL_GetGamepadType(opened_pad) == SDL_GAMEPAD_TYPE_XBOXONE) &&
-               (vid == 0x045E || SDL_GetGamepadType(opened_pad) == SDL_GAMEPAD_TYPE_XBOXONE)) {
-        if (!rh.xbox_rumble_create || !rh.xbox_rumble_push_half_sample || !rh.xbox_rumble_tick) {
-            plat_xchg32(&hd_pad_kind, HD_PAD_NONE);
-            return;
-        }
-        bool xbox_bt = conn == SDL_JOYSTICK_CONNECTION_WIRELESS ? true
-                     : conn == SDL_JOYSTICK_CONNECTION_WIRED    ? false
-                     : !(pid == 0x02D1 || pid == 0x02DD || pid == 0x02E3 || pid == 0x02EA || pid == 0x02FF ||
-                         pid == 0x0B00 || pid == 0x0B0A || pid == 0x0B12);
-        plat_xchg32(&hd_pad_kind, xbox_bt ? HD_PAD_XBOX_BT : HD_PAD_XBOX_USB);
-        haptics_thread_start();
-        if (!rh_xbox_on) {
-            rt_log("input: Xbox One Rumble off (TOTK_XBOX_RUMBLE=0); using standard SDL rumble");
-            return;
-        }
-        xbox_rumble = rh.xbox_rumble_create(xbox_bt);
-        if (!xbox_rumble) return;
-        rt_log("input: RenHDrum Xbox One Rumble active (%s, triggers %s)",
-               xbox_bt ? "Bluetooth" : "USB", rh_xbox_trig ? "on" : "off");
-    } else if (family == RENHDRUM_FAMILY_STEAM ||
-               (vid == 0x28DE && (pid == 0x1302 || pid == 0x1303 || pid == 0x1304))) {
-        int is_wireless = pid != 0x1302;
-        plat_xchg32(&hd_pad_kind, is_wireless ? HD_PAD_STEAM_BT : HD_PAD_STEAM_USB);
-        haptics_thread_start();
-        if (!rh_steam_on) {
-            rt_log("input: Steam Controller (2026) HD Rumble off (TOTK_STEAM_RUMBLE=0); using standard SDL rumble");
-            return;
-        }
-        if ((!rh.valve_grip_dsp_create_ex && !rh.valve_grip_dsp_create) || !rh.valve_grip_build_report) {
-            rt_log("input: Steam Controller (2026) grip functions missing in renhdrum; using standard SDL rumble");
-            return;
-        }
-        if (SDL_GetGamepadSteamHandle(opened_pad) != 0) {
-            rt_log("input: Steam Input virtual pad active; skipping raw Steam Controller (2026) grip HID");
-            return;
-        }
-#ifndef _WIN32
-        if (pid == 0x1303) {
-            rt_log("input: Steam Controller (2026) Bluetooth grip streaming requires Windows; using standard rumble");
-            return;
-        }
-#endif
-        const char *path = SDL_GetGamepadPath(opened_pad);
-        if (!path || !*path) path = SDL_GetJoystickPath(joy);
-        if (!path || !*path) return;
-        steam_hid = SDL_hid_open_path(path);
-        if (!steam_hid) {
-            rt_log("input: SDL_hid_open_path failed for Steam Controller (2026) (%s); falling back to standard rumble",
-                   SDL_GetError());
-            return;
-        }
-        steam_format = (has_info && info.steam_grip_format) ? (uint8_t)info.steam_grip_format
-                     : pid == 0x1302                        ? RENHDRUM_VALVE_GRIP_FORMAT_MULAW_8K
-                                                            : RENHDRUM_VALVE_GRIP_FORMAT_MULAW_4K;
-        steam_period_ns = steam_format == RENHDRUM_VALVE_GRIP_FORMAT_MULAW_8K
-                              ? RENHDRUM_VALVE_GRIP_PERIOD_NS_8K
-                              : RENHDRUM_VALVE_GRIP_PERIOD_NS_4K;
-        RenHdcDualSenseDsp *dsp = rh.valve_grip_dsp_create_ex
-                                      ? rh.valve_grip_dsp_create_ex(rh_steam_vol, rh_steam_crisp != 0, true)
-                                      : rh.valve_grip_dsp_create(rh_steam_vol, rh_steam_crisp != 0);
-        if (!dsp) {
-            SDL_hid_close(steam_hid);
-            steam_hid = NULL;
-            steam_format = 0;
-            steam_period_ns = 0;
-            return;
-        }
-        plat_mutex_lock(&dsp_lock);
-        steam_dsp = dsp;
-        plat_mutex_unlock(&dsp_lock);
-        SDL_RumbleGamepad(opened_pad, 0, 0, 0);
-        rt_log("input: RenHDrum Steam Controller (2026) grip HD Rumble active (%s, volume %d%%, crisp %s)",
-               pid == 0x1302 ? "USB 8 kHz" : pid == 0x1304 ? "Wireless dongle 4 kHz" : "Bluetooth 4 kHz",
-               rh_steam_vol, rh_steam_crisp ? "on" : "off");
-    } else {
-        plat_xchg32(&hd_pad_kind, HD_PAD_NONE);
-    }
-}
-
-static void renhdrum_sync_cfg(void) {
-    if (cfg_version() == rh_cfg_seen) return;
-    int was_hd_on = rh_hd_on, was_bt_level = rh_bt_level, was_hd_crisp = rh_hd_crisp, was_hd_bt_crisp = rh_hd_bt_crisp;
-    int was_ds_on = rh_ds_on, was_ds_hd = rh_ds_hd_haptics, was_ds_vol = rh_ds_vol, was_ds_crisp = rh_ds_crisp,
-        was_ds_bt_crisp = rh_ds_bt_crisp, was_ds_tlvl = rh_ds_trig_lvl, was_ds_trig_vib = rh_ds_trig_vib;
-    int was_xbox_on = rh_xbox_on, was_xbox_trig = rh_xbox_trig;
-    int was_steam_on = rh_steam_on, was_steam_vol = rh_steam_vol, was_steam_crisp = rh_steam_crisp;
-    renhdrum_read_cfg();
-    int kind = (int)plat_cas32(&hd_pad_kind, 0, 0);
-    uint64_t now = plat_now_ns();
-    if (kind == HD_PAD_DUALSENSE_USB || kind == HD_PAD_DUALSENSE_BT) {
-        if (rh_ds_on != was_ds_on) {
-            renhdrum_open_pad(pad);
-            return;
-        }
-        if (dualsense_dsp) {
-            int crisp = ds_is_bt ? rh_ds_bt_crisp : rh_ds_crisp;
-            int was_crisp = ds_is_bt ? was_ds_bt_crisp : was_ds_crisp;
-            if (rh_ds_vol != was_ds_vol || crisp != was_crisp) {
-                RenHdcDualSenseDsp *new_dsp = rh.dualsense_dsp_create(rh_ds_vol, crisp != 0);
-                if (new_dsp) {
-                    if (rh.dualsense_dsp_set_speaker)
-                        rh.dualsense_dsp_set_speaker(new_dsp, (ds_speaker_on || (ds_is_bt && ds_bt_report36))
-                                                                  ? RENHDRUM_HD_HAPTICS_SPEAKER_PERCENT
-                                                                  : 0);
-                    plat_mutex_lock(&dsp_lock);
-                    RenHdcDualSenseDsp *old = dualsense_dsp;
-                    dualsense_dsp = new_dsp;
-                    plat_mutex_unlock(&dsp_lock);
-                    if (old) rh.dualsense_dsp_destroy(old);
-                }
-            }
-            if (rh_ds_hd_haptics != was_ds_hd) {
-                dualsense_sync_hd_haptics();
-                if (ds_is_bt)
-                    rt_log("input: DualSense Bluetooth mode switched to report %s",
-                           ds_bt_report36 ? "0x36 (HD Haptics)" : "0x32");
-            }
-        }
-        if (rh_ds_trig_lvl != was_ds_tlvl || rh_ds_trig_vib != was_ds_trig_vib) {
-            dualsense_sync_triggers(now);
-            dualsense_triggers_step(now);
-        }
-    } else if (kind == HD_PAD_SWITCH2_USB) {
-        if (rh_hd_on != was_hd_on) {
-            if (!rh_hd_on) {
-                renhdrum_close_pad(pad);
-                plat_xchg32(&hd_pad_kind, HD_PAD_SWITCH2_USB);
-            } else {
-                renhdrum_open_pad(pad);
-            }
-        }
-    } else if (kind == HD_PAD_SWITCH_USB || kind == HD_PAD_SWITCH_BT) {
-        if (rh_hd_on != was_hd_on) {
-            if (!rh_hd_on) {
-                renhdrum_close_pad(pad);
-                plat_xchg32(&hd_pad_kind, kind);
-            } else {
-                renhdrum_open_pad(pad);
-            }
-        } else if (renhdrum_engine &&
-                   (rh_bt_level != was_bt_level || rh_hd_crisp != was_hd_crisp || rh_hd_bt_crisp != was_hd_bt_crisp)) {
-            RenHdcSettings settings = renhdrum_make_settings();
-            rh.engine_apply_settings(renhdrum_engine, &settings);
-        }
-    } else if (kind == HD_PAD_XBOX_USB || kind == HD_PAD_XBOX_BT) {
-        if (rh_xbox_on != was_xbox_on) {
-            if (!rh_xbox_on) {
-                renhdrum_close_pad(pad);
-                plat_xchg32(&hd_pad_kind, kind);
-            } else {
-                renhdrum_open_pad(pad);
-            }
-        } else if (!rh_xbox_trig && was_xbox_trig && pad) {
-            SDL_RumbleGamepadTriggers(pad, 0, 0, 0);
-        }
-    } else if (kind == HD_PAD_STEAM_USB || kind == HD_PAD_STEAM_BT) {
-        if (rh_steam_on != was_steam_on) {
-            if (!rh_steam_on) {
-                renhdrum_close_pad(pad);
-                plat_xchg32(&hd_pad_kind, kind);
-            } else {
-                renhdrum_open_pad(pad);
-            }
-        } else if (steam_dsp && (rh_steam_vol != was_steam_vol || rh_steam_crisp != was_steam_crisp)) {
-            RenHdcDualSenseDsp *new_dsp = rh.valve_grip_dsp_create_ex
-                                              ? rh.valve_grip_dsp_create_ex(rh_steam_vol, rh_steam_crisp != 0, true)
-                                              : rh.valve_grip_dsp_create(rh_steam_vol, rh_steam_crisp != 0);
-            if (new_dsp) {
-                plat_mutex_lock(&dsp_lock);
-                RenHdcDualSenseDsp *old = steam_dsp;
-                steam_dsp = new_dsp;
-                plat_mutex_unlock(&dsp_lock);
-                if (old) rh.dualsense_dsp_destroy(old);
-            }
-        }
-    }
-}
-
-void input_haptics_stop(void) {
-    plat_mutex_lock(&lock);
-    plat_xchg32(&rumble_ready, 0);
-    rumble_cancel();
-    renhdrum_close_pad(pad);
-    if (pad) {
-        SDL_CloseGamepad(pad);
-        pad = NULL;
-    }
-    plat_mutex_unlock(&lock);
-}
-
 static int has_motion(SDL_Gamepad *g) {
     return SDL_GamepadHasSensor(g, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(g, SDL_SENSOR_ACCEL);
 }
@@ -2951,12 +539,38 @@ static int unhidden_pad_present(void) {
 // way to the virtual pad once it is (pad_physical looks again every RESCAN_MS while pad_hidden): otherwise Steam's
 // remapping would be lost for the session. The hidden controller then stays open for its sensors (motion_extra), so
 // its bias and orientation go on.
+#ifdef _WIN32
+void hos_log(const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    rt_log("%s", buf);
+}
+
+int64_t hos_now_ns(void) {
+    return (int64_t)plat_now_ns();
+}
+
+int hos_sdl_init(uint32_t subsystems) {
+    return SDL_InitSubSystem(subsystems) ? 1 : 0;
+}
+#endif
+
+static int is_steam_virtual_pad(SDL_Gamepad *p) {
+    if (!p) return 0;
+    if (SDL_GetGamepadSteamHandle(p) != 0) return 1;
+    return SDL_GetGamepadVendor(p) == 0x28DE && SDL_GetGamepadProduct(p) == 0x11FF;
+}
+
 static void scan_pads(void) {
     if (pad && SDL_GamepadConnected(pad)) {
         if (!pad_hidden || !unhidden_pad_present()) return;
         rt_log("input: Steam Input's virtual gamepad is up: buttons move to it from \"%s\"", SDL_GetGamepadName(pad));
-        renhdrum_close_pad(pad);
-        plat_xchg32(&hd_pad_kind, HD_PAD_NONE);
+#ifdef _WIN32
+        rh_detach(pad);
+#endif
         if (!motion_extra && has_motion(pad)) motion_extra = pad;
         else SDL_CloseGamepad(pad);
         pad = NULL;
@@ -2967,8 +581,9 @@ static void scan_pads(void) {
     if (pad) {
         plat_xchg32(&rumble_ready, 0);
         rumble_cancel();
-        renhdrum_close_pad(pad);
-        plat_xchg32(&hd_pad_kind, HD_PAD_NONE);
+#ifdef _WIN32
+        rh_detach(pad);
+#endif
         SDL_CloseGamepad(pad); pad = NULL; sensor_pad = 0; sensor_ok = 0;
         // Its bias and an attempt collecting from it go with it; the next pad gets its own in pad_bias_select.
         motion_bias_reset(motion_global());
@@ -3005,13 +620,15 @@ static void scan_pads(void) {
                                                                                       : PAD_LABEL_NONE);
     }
     pad_layout = -1;
+#ifdef _WIN32
+    if (!is_steam_virtual_pad(pad) && !rh_is_active(pad)) rh_attach(pad);
+#endif
     int motion = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL);
     uint16_t rv, rp;
     raw_ids(SDL_GetGamepadID(pad), &rv, &rp);
     rt_log("input: gamepad \"%s\" %04x:%04x%s (%s, %s, east button %s)", SDL_GetGamepadName(pad), rv, rp,
            steam_virtual(pad) ? " Steam Input" : "", pad_rumble ? "rumble" : "no rumble",
            motion ? "gyro and accelerometer" : "no motion sensors", pad_east_a ? "labelled A" : "not labelled A");
-    renhdrum_open_pad(pad);
 }
 
 // Under lock: the layout of the open gamepad, picked again when a setting or the gamepad changed; logs each change.
@@ -3028,26 +645,36 @@ static int pad_layout_get(void) {
     return pad_layout;
 }
 
-// The TOTK_BIND_* values last applied, one per line; the tables are built again when one changes (the menu's remapping rows write
-// them while the game runs). Under lock.
+// The parser's bounded prefix of each TOTK_BIND_* value last applied; the tables are built again when one changes
+// (the menu's remapping rows write them while the game runs). Under lock.
 static unsigned binds_seen = ~0u;
-static char binds_applied[4096];
+static int binds_ready;
+static char binds_applied[ACTION_COUNT][INPUT_BINDING_TEXT_MAX];
 
-static void binds_refresh(void) {
-    unsigned v = cfg_version();
-    if (v == binds_seen) return;
-    binds_seen = v;
-    char now[sizeof binds_applied];
-    size_t len = 0;
+// Keep the text buffer off the unchanged configuration's polling stack.
+static __attribute__((noinline)) void binds_refresh_changed(void) {
+    char now[INPUT_BINDING_TEXT_MAX];
+    int changed = !binds_ready;
     for (int a = 0; a < ACTION_COUNT; a++) {
         char var[32];
         snprintf(var, sizeof var, "TOTK_BIND_%s", input_action_name(a));
         const char *s = cfg_get(var);
-        len += (size_t)snprintf(now + len, len < sizeof now ? sizeof now - len : 0, "%s\n", s ? s : "");
+        snprintf(now, sizeof now, "%s", s ? s : "");
+        if (strcmp(now, binds_applied[a])) {
+            memcpy(binds_applied[a], now, strlen(now) + 1);
+            changed = 1;
+        }
     }
-    if (!strcmp(now, binds_applied)) return;
-    memcpy(binds_applied, now, sizeof now);
+    if (!changed) return;
+    binds_ready = 1;
     input_map_configure();
+}
+
+static void binds_refresh(void) {
+    unsigned v = cfg_version();
+    if (binds_ready && v == binds_seen) return;
+    binds_seen = v;
+    binds_refresh_changed();
 }
 
 // TOTK_TEST_PAD=<lx>,<ly>,<rx>,<ry> (test runs): an SDL virtual gamepad whose sticks rest at these raw SDL axis values
@@ -3122,11 +749,15 @@ static void start(void) {
     else
         rt_log("input: the gamepad pauses while the window has no focus (%s)",
                strcmp(bg, "0") ? "Steam started the game; pad_background = 1 keeps it" : "pad_background = 0");
-    if ((cfg_bool("TOTK_XBOX_RUMBLE") && cfg_bool("TOTK_XBOX_TRIGGERS") && renhdrum_load()) ||
-        cfg_bool("TOTK_RUMBLE_TRIGGERS"))
-        SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, "1");
     if (!SDL_Init(SDL_INIT_GAMEPAD)) { state = -1; rt_log("input: SDL gamepad init failed (%s), keyboard only", SDL_GetError()); }
     else state = 1;
+#ifdef _WIN32
+    if (state == 1) {
+        rh_set_switch_gen(1);
+        rh_load();
+        rh_set_enabled(cfg_bool("TOTK_HD_RUMBLE"));
+    }
+#endif
     if (state == 1) test_pad_attach();
     if (state == 1) {
         scan_pads();
@@ -3249,33 +880,10 @@ static void wheel_route(uint64_t *bp, int32_t sl[2], int32_t sr[2]) {
 static int pad_physical(uint8_t pd[PAD_COUNT]) {
     if ((!pad || !SDL_GamepadConnected(pad) || pad_hidden) && plat_now_ns() / 1000000u >= next_scan) { next_scan = plat_now_ns() / 1000000u + RESCAN_MS; scan_pads(); }
     SDL_UpdateGamepads();
-    if (!pad || !SDL_GamepadConnected(pad)) {
-        pad_trig_down[0] = pad_trig_down[1] = 0;
-        return 0;
-    }
+    if (!pad || !SDL_GamepadConnected(pad)) return 0;
     for (int p = PAD_SOUTH; p < PAD_ZL; p++) pd[p] = SDL_GetGamepadButton(pad, pad_sdl[p]);
-    int raw_trig[2] = {SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER),
-                       SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)};
-    unsigned zr_route = bow_zr_threshold_active() ? ds_trig_route(B_ZR) : 0u;
-    unsigned zl_route = zl_shield_threshold_active() ? (ds_trig_route(B_ZL) & ~ds_trig_route(B_ZR)) : 0u;
-    uint32_t now_ms_pad = zl_route ? (uint32_t)(plat_now_ns() / 1000000ull) : 0u;
-    int zl_imp_hold = zl_route && ds_zl_impact_hold_until_ms &&
-                      (int32_t)(ds_zl_impact_hold_until_ms - now_ms_pad) > 0;
-    for (int s = 0; s < 2; s++) {
-        if (zr_route >> s & 1u) {
-            if (pad_trig_down[s]) pad_trig_down[s] = raw_trig[s] >= BOW_ZR_RELEASE_ON;
-            else pad_trig_down[s] = raw_trig[s] >= BOW_ZR_PRESS_ON;
-        } else if (zl_route >> s & 1u) {
-            if (pad_trig_down[s])
-                pad_trig_down[s] = raw_trig[s] >= (zl_imp_hold ? ZL_GUARD_IMPACT_HOLD_ON : ZL_GUARD_RELEASE_ON);
-            else
-                pad_trig_down[s] = raw_trig[s] >= ZL_GUARD_PRESS_ON;
-        } else {
-            pad_trig_down[s] = raw_trig[s] > TRIGGER_ON;
-        }
-    }
-    pd[PAD_ZL] = pad_trig_down[0];
-    pd[PAD_ZR] = pad_trig_down[1];
+    pd[PAD_ZL] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > TRIGGER_ON;
+    pd[PAD_ZR] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > TRIGGER_ON;
     for (int p = PAD_ZR + 1; p < PAD_COUNT; p++) pd[p] = SDL_GetGamepadButton(pad, pad_sdl[p]);   // false without paddles or touchpad
     return 1;
 }
@@ -3293,18 +901,28 @@ static int pad_read(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     if (!pad_physical(pd)) {
         memset(pad_seen, 0, sizeof pad_seen);
         memset(trigger_seen, 0, sizeof trigger_seen);
+#ifdef _WIN32
+        totk_trigger_reset();
+#endif
         return 0;
     }
     memcpy(pad_seen, pd, sizeof pd);
     pad_seen[PAD_GUIDE] = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_GUIDE);
     trigger_seen[0] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
     trigger_seen[1] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
-    if (pad_ds5 && (ds_preset[0] || ds_preset[1]) && (trigger_seen[0] > 400 || trigger_seen[1] > 400))
-        plat_xchg32(&haptics_work, 1);
+#ifdef _WIN32
+    {
+        uint16_t vid = SDL_GetGamepadVendor(pad), pid = SDL_GetGamepadProduct(pad);
+        int is_ds = !is_steam_virtual_pad(pad) && vid == 0x054C && (pid == 0x0CE6 || pid == 0x0DF2);
+        if (is_ds && rh_is_active(pad) && rh_trigger_director_ok() && rh_hd_triggers_on())
+            totk_trigger_step(trigger_seen[0] / 32767.0f, trigger_seen[1] / 32767.0f);
+        else
+            totk_trigger_reset();
+    }
+#endif
     *b |= input_map_pad_buttons(pd, pad_layout_get());
     stick(SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, stick_dead_get(0), sl);
     stick(SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, stick_dead_get(1), sr);
-    if (cfg_version() != rh_cfg_seen) renhdrum_sync_cfg();
     return 1;
 }
 
@@ -3558,23 +1176,6 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     int overlay = input_overlay_gate(&overlay_held, &b);
     sl[0] = st[0], sl[1] = st[1], sr[0] = st[2], sr[1] = st[3];
     freecam_gate(&b, sl, sr);   // TOTK_FREECAM_PAD steps the free camera, which takes the pad while moving (freecam.c)
-    if (input_hd_pad_kind() != HD_PAD_NONE) {
-        InputGameplayState gs;
-        input_gameplay_state(&gs);
-        if ((gs.flags & (INPUT_PLAYER_BOW_HAND | INPUT_PLAYER_BOW_DRAWN | INPUT_PLAYER_BOW_USING |
-                         INPUT_PLAYER_SHIELD_GUARD | INPUT_PLAYER_SHIELD_IMPACT | INPUT_PLAYER_SHIELD_SURF |
-                         INPUT_PLAYER_ABILITY | INPUT_PLAYER_FUSE_AIM | INPUT_PLAYER_IN_EVENT)) ||
-            (pad_ds5 && rh_ds_trig_lvl != DS_TRIG_OFF &&
-             (gs.flags & (INPUT_PLAYER_SHIELD_EQUIPPED | INPUT_PLAYER_BOW_EQUIPPED))) ||
-            ((b & (1ull << B_ZL)) && (gs.flags & INPUT_PLAYER_SHIELD_EQUIPPED)) ||
-            ds_bow_active || ds_bow_recover_until_ms || ds_zl_guard_latched || ds_zl_impact_hold_until_ms ||
-            ds_fuse_aim_active ||
-            input_has_gameplay_events() ||
-            ((ds_preset_active[0] || ds_preset_active[1] || ds_tri_valid[0] || ds_tri_valid[1]) &&
-             (menu_is_open() || g_block != 0 || quicksave_busy() || menu_cursor_nonplay() || movie_playing() ||
-              !input_camera_playable())))
-            plat_xchg32(&haptics_work, 1);
-    }
     plat_mutex_unlock(&lock);
     if (toggle) menu_toggle();
     if (overlay) menu_perf_cycle();
@@ -3617,6 +1218,10 @@ void input_menu(int open) {
     plat_xchg32(&g_menu, open ? 1 : 2);
     if (!open) ikb_menu_closed();   // the capture before Esc comes back
     ikb_cursor_update();
+}
+
+int input_host_menu_open(void) {
+    return __atomic_load_n(&g_menu, __ATOMIC_RELAXED) == 1;
 }
 
 // 1 while flag (g_block, g_menu) blocks the game's input; state 2 ends at the first poll with nothing held, or with
@@ -3720,134 +1325,6 @@ int input_rumble_triggers_enabled(void) {
     return cfg_bool("TOTK_RUMBLE_TRIGGERS");
 }
 
-int input_hd_pad_kind(void) {
-    return (int)plat_cas32(&hd_pad_kind, 0, 0);
-}
-
-int input_hd_rumble(int side, float left_al, float left_fl, float left_ah, float left_fh,
-                    float right_al, float right_fl, float right_ah, float right_fh) {
-    int handled = 0;
-    plat_mutex_lock(&lock);
-    if (state == 1 && pad && SDL_GamepadConnected(pad)) {
-        renhdrum_sync_cfg();
-        uint64_t now = plat_now_ns();
-        int left_nz = left_al > 0.0f || left_ah > 0.0f;
-        int right_nz = right_al > 0.0f || right_ah > 0.0f;
-        int non_zero = side == 0 ? left_nz : side == 1 ? right_nz : (left_nz || right_nz);
-        if (side != 1) {
-            hd_active_side[0] = left_nz;
-            if (left_nz) hd_last_push_ns[0] = now;
-            game_hd_sample[0][0] = left_al; game_hd_sample[0][1] = left_fl;
-            game_hd_sample[0][2] = left_ah; game_hd_sample[0][3] = left_fh;
-        }
-        if (side != 0) {
-            hd_active_side[1] = right_nz;
-            if (right_nz) hd_last_push_ns[1] = now;
-            game_hd_sample[1][0] = right_al; game_hd_sample[1][1] = right_fl;
-            game_hd_sample[1][2] = right_ah; game_hd_sample[1][3] = right_fh;
-        }
-        if (vcm_burst_kind) {
-            if (pad_ds5) {
-                if (side != 1) {
-                    ds_tri_sample[0][0] = left_al; ds_tri_sample[0][1] = left_fl;
-                    ds_tri_sample[0][2] = left_ah; ds_tri_sample[0][3] = left_fh;
-                    ds_tri_fresh[0] = 1;
-                }
-                if (side != 0) {
-                    ds_tri_sample[1][0] = right_al; ds_tri_sample[1][1] = right_fl;
-                    ds_tri_sample[1][2] = right_ah; ds_tri_sample[1][3] = right_fh;
-                    ds_tri_fresh[1] = 1;
-                }
-                if (ds_tri[0] || ds_tri[1] || ds_preset[0] || ds_preset[1]) dualsense_triggers_step(now);
-            }
-            if (vcm_burst_kind) haptics_step_burst_locked(now);
-            handled = dualsense_dsp ? (ds_is_bt ? (ds_hid != NULL) : (ds_audio_stream != NULL))
-                    : pro2_engine != NULL || (steam_dsp && steam_hid) || renhdrum_engine != NULL ||
-                      (xbox_rumble && rh.xbox_rumble_push_half_sample);
-        } else if (pad_ds5) {
-            if (side != 1) {
-                ds_tri_sample[0][0] = left_al; ds_tri_sample[0][1] = left_fl;
-                ds_tri_sample[0][2] = left_ah; ds_tri_sample[0][3] = left_fh;
-                ds_tri_fresh[0] = 1;
-            }
-            if (side != 0) {
-                ds_tri_sample[1][0] = right_al; ds_tri_sample[1][1] = right_fl;
-                ds_tri_sample[1][2] = right_ah; ds_tri_sample[1][3] = right_fh;
-                ds_tri_fresh[1] = 1;
-            }
-            if (dualsense_dsp) {
-                dsp_push_target(dualsense_dsp, side, left_al, left_fl, left_ah, left_fh,
-                                right_al, right_fl, right_ah, right_fh);
-                handled = ds_is_bt ? (ds_hid != NULL) : (ds_audio_stream != NULL);
-                if (ds_is_bt) {
-                    if (non_zero && (!ds_bt_last_active_ns || now - ds_bt_last_active_ns >= 2000000000ull)) {
-                        ds_bt_next_ns = now;
-                        dualsense_bt_tick(now);
-                    }
-                    if (non_zero) plat_xchg32(&haptics_work, 1);
-                } else if (non_zero) {
-                    plat_xchg32(&haptics_work, 1);
-                }
-            } else if (non_zero && (ds_tri[0] || ds_tri[1])) {
-                plat_xchg32(&haptics_work, 1);
-            }
-            if (ds_tri[0] || ds_tri[1] || ds_preset[0] || ds_preset[1]) dualsense_triggers_step(now);
-        } else if (pro2_engine && rh.pro2_push_half_sample) {
-            int64_t now_us = (int64_t)(now / 1000u);
-            if (side == 0)
-                rh.pro2_push_half_sample(pro2_engine, now_us, false, left_al, left_fl, left_ah, left_fh);
-            else if (side == 1)
-                rh.pro2_push_half_sample(pro2_engine, now_us, true, right_al, right_fl, right_ah, right_fh);
-            else {
-                rh.pro2_push_half_sample(pro2_engine, now_us, false, left_al, left_fl, left_ah, left_fh);
-                rh.pro2_push_half_sample(pro2_engine, now_us, true, right_al, right_fl, right_ah, right_fh);
-            }
-            if (non_zero) {
-                pro2_last_push_ns = now;
-                plat_xchg32(&haptics_work, 1);
-            }
-            pro2_hd_tick(now);
-            handled = pro2_engine != NULL;
-        } else if (steam_dsp && steam_hid) {
-            dsp_push_target(steam_dsp, side, left_al, left_fl, left_ah, left_fh,
-                            right_al, right_fl, right_ah, right_fh);
-            if (non_zero && (!steam_last_active_ns || now - steam_last_active_ns >= 100000000ull)) {
-                steam_next_ns = now;
-                steam_grip_tick(now);
-            }
-            if (non_zero) plat_xchg32(&haptics_work, 1);
-            handled = 1;
-        } else if (renhdrum_engine) {
-            int64_t now_us = (int64_t)(now / 1000u);
-            if (side == 0 && rh.engine_push_half_sample)
-                rh.engine_push_half_sample(renhdrum_engine, now_us, false, left_al, left_fl, left_ah, left_fh);
-            else if (side == 1 && rh.engine_push_half_sample)
-                rh.engine_push_half_sample(renhdrum_engine, now_us, true, right_al, right_fl, right_ah, right_fh);
-            else
-                rh.engine_push_sample(renhdrum_engine, now_us, left_al, left_fl, left_ah, left_fh,
-                                      right_al, right_fl, right_ah, right_fh);
-            switch_hd_tick(now);
-            if (non_zero) plat_xchg32(&haptics_work, 1);
-            handled = 1;
-        } else if (xbox_rumble && rh.xbox_rumble_push_half_sample) {
-            int64_t now_us = (int64_t)(now / 1000u);
-            if (side == 0)
-                rh.xbox_rumble_push_half_sample(xbox_rumble, now_us, false, left_al, left_fl, left_ah, left_fh);
-            else if (side == 1)
-                rh.xbox_rumble_push_half_sample(xbox_rumble, now_us, true, right_al, right_fl, right_ah, right_fh);
-            else {
-                rh.xbox_rumble_push_half_sample(xbox_rumble, now_us, false, left_al, left_fl, left_ah, left_fh);
-                rh.xbox_rumble_push_half_sample(xbox_rumble, now_us, true, right_al, right_fl, right_ah, right_fh);
-            }
-            xbox_hd_tick(now);
-            if (non_zero) plat_xchg32(&haptics_work, 1);
-            handled = 1;
-        }
-    }
-    plat_mutex_unlock(&lock);
-    return handled;
-}
-
 // The rumble worker. input_rumble only stores the newest request (rq) and wakes the worker; the worker sends it to the
 // gamepad. A Bluetooth HID write can block for tens of milliseconds, and the callers are the guest thread that runs
 // SendVibrationValue and every path that takes `lock`, so no SDL rumble call is made on them. Requests that pile up
@@ -3869,17 +1346,13 @@ static PlatThread *rumble_thread;
 
 static void rumble_write(uint16_t low, uint16_t high, uint32_t ms) {
     SDL_Gamepad *g = NULL;
-    int is_ds5 = 0;
     int triggers = input_rumble_triggers_enabled();
     plat_mutex_lock(&lock);
-    if (state == 1 && pad && pad_rumble) {
-        is_ds5 = pad_ds5;
-        g = SDL_OpenGamepad(SDL_GetGamepadID(pad));
-    }
+    if (state == 1 && pad && pad_rumble) g = SDL_OpenGamepad(SDL_GetGamepadID(pad));
     plat_mutex_unlock(&lock);
     if (!g) return;
     SDL_RumbleGamepad(g, low, high, ms);
-    if (triggers && !is_ds5) SDL_RumbleGamepadTriggers(g, high, high, ms);   // unsupported pads return false: ignored
+    if (triggers) SDL_RumbleGamepadTriggers(g, high, high, ms);   // unsupported pads return false: ignored
     SDL_CloseGamepad(g);
 }
 
@@ -4150,4 +1623,108 @@ int input_motion_calib_state(char *pad, size_t cap) {
     if (pad && cap) snprintf(pad, cap, "%s", calib_pad_name);
     plat_mutex_unlock(&lock);
     return st;
+}
+
+void input_shutdown(void) {
+    audio_mixer_rh_flush();
+    plat_mutex_lock(&lock);
+#ifdef _WIN32
+    rh_shutdown();
+#endif
+    if (pad) {
+        SDL_CloseGamepad(pad);
+        pad = NULL;
+        sensor_pad = 0;
+        sensor_ok = 0;
+        plat_xchg32(&pad_layout_shown, -1);
+        for (int i = 0; i < 4; i++) plat_xchg32(&pad_labels[i], PAD_LABEL_NONE);
+    }
+    plat_mutex_unlock(&lock);
+}
+
+int input_hd_vibration(int side, float al, float fl, float ah, float fh) {
+#ifdef _WIN32
+    return rh_vibration(side, al, fl, ah, fh);
+#else
+    (void)side; (void)al; (void)fl; (void)ah; (void)fh;
+    return 0;
+#endif
+}
+
+void input_hd_permit(int on) {
+#ifdef _WIN32
+    rh_permit(on);
+#else
+    (void)on;
+#endif
+}
+
+void input_hd_set_enabled(int on) {
+#ifdef _WIN32
+    rh_set_enabled(on);
+    if (on) {
+        plat_mutex_lock(&lock);
+        if (state == 1 && pad && !is_steam_virtual_pad(pad) && !rh_is_active(pad)) rh_attach(pad);
+        plat_mutex_unlock(&lock);
+    }
+#else
+    (void)on;
+#endif
+}
+
+int input_hd_active(void) {
+#ifdef _WIN32
+    int active = 0;
+    plat_mutex_lock(&lock);
+    if (state == 1 && pad) active = rh_is_active(pad);
+    plat_mutex_unlock(&lock);
+    return active;
+#else
+    return 0;
+#endif
+}
+
+const char *input_hd_status(void) {
+#ifdef _WIN32
+    return rh_status_line();
+#else
+    return "HD Rumble is not supported on this platform";
+#endif
+}
+
+void input_hd_pad_info(uint32_t *dev_mask, int *link, char *name, size_t name_cap) {
+    uint32_t mask = 0;
+    int lk = INPUT_HD_LINK_NONE;
+    if (name && name_cap) name[0] = 0;
+    plat_mutex_lock(&lock);
+    if (state == 1 && pad && SDL_GamepadConnected(pad)) {
+        uint16_t vid = SDL_GetGamepadVendor(pad);
+        uint16_t pid = SDL_GetGamepadProduct(pad);
+        SDL_GamepadType gtype = SDL_GetGamepadType(pad);
+        int bt = SDL_GetGamepadConnectionState(pad) == SDL_JOYSTICK_CONNECTION_WIRELESS;
+        if (!is_steam_virtual_pad(pad)) {
+            if (vid == 0x057E && pid == 0x2009) mask = INPUT_HD_DEV_SWITCH;
+            else if (vid == 0x054C && (pid == 0x0CE6 || pid == 0x0DF2)) mask = INPUT_HD_DEV_DUALSENSE;
+            else if (vid == 0x28DE && (pid == 0x1302 || pid == 0x1303 || pid == 0x1304)) mask = INPUT_HD_DEV_STEAM;
+            else if (gtype == SDL_GAMEPAD_TYPE_XBOXONE || vid == 0x045E) mask = INPUT_HD_DEV_XBOX;
+        }
+        if (mask) {
+            lk = bt ? INPUT_HD_LINK_BT : INPUT_HD_LINK_USB;
+            if (name && name_cap) copy_name(name, name_cap, SDL_GetGamepadName(pad));
+        }
+    }
+    plat_mutex_unlock(&lock);
+    if (dev_mask) *dev_mask = mask;
+    if (link) *link = lk;
+}
+
+void input_hd_test_rumble(void) {
+#ifdef _WIN32
+    if (cfg_bool("TOTK_HD_RUMBLE")) {
+        int l = rh_vibration(0, 0.55f, 160.0f, 0.45f, 320.0f);
+        int r = rh_vibration(1, 0.55f, 160.0f, 0.45f, 320.0f);
+        if (l && r) return;
+    }
+#endif
+    input_rumble(32768, 32768, 220);
 }

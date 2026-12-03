@@ -16,6 +16,10 @@
 #include "cfg.h"
 #include "host.h"
 #include "platform/platform.h"
+#ifdef _WIN32
+#include "renhdrum_recomp_bridge.h"
+#include "totk_sound_rules.h"
+#endif
 
 #include <stdatomic.h>
 #include <string.h>
@@ -24,10 +28,25 @@
 #define RANGE_CAP 4096    // address ranges, a ring: the oldest go first. Lookups scan it, so it stays small
 #define COEF_CAP 65536    // coefficient tables, open addressing; a full probe run drops the new table (it counts as SFX)
 #define COEF_PROBES 64
+#define RH_NEAR_GAIN 0.35f
+
+#ifndef RENHDRUM_SND_WEAPON
+#define RENHDRUM_SND_WEAPON 2
+#define RENHDRUM_SND_HIT 3
+#endif
+
+int rh_pad_gate(int cls, int is_bow_name, int bow_recent, int is_player_hit, float near) {
+    if (cls != RENHDRUM_SND_WEAPON && cls != RENHDRUM_SND_HIT) return cls;
+    if (is_bow_name) return bow_recent ? cls : 0;
+    if (is_player_hit) return cls;
+    return near >= RH_NEAR_GAIN ? cls : 0;
+}
 
 typedef struct {
     uint64_t start, end;
     uint8_t cat;
+    uint8_t rh;
+    uint32_t rh_crc;
 } Range;
 
 static Range ranges[RANGE_CAP];
@@ -37,6 +56,8 @@ static PlatMutex range_lock = PLAT_MUTEX_INIT;
 typedef struct {
     _Atomic uint64_t hash;   // 0 = free; a slot is claimed once and never freed
     _Atomic uint8_t cat;
+    _Atomic uint8_t rh;
+    _Atomic uint32_t rh_crc;
 } Coef;
 
 static Coef coefs[COEF_CAP];
@@ -65,6 +86,41 @@ int audio_cat_active(void) {
     return atomic_load_explicit(&on, memory_order_relaxed);
 }
 
+int audio_cat_rh_on(void) {
+#ifdef _WIN32
+    static _Atomic unsigned seen = ~0u;
+    static _Atomic int on;
+    static _Atomic int tbl_state;   // 0 = untested, 1 = missing, 2 = ready
+    static PlatMutex init_lock = PLAT_MUTEX_INIT;
+    unsigned ver = cfg_version();
+    if (atomic_load_explicit(&seen, memory_order_acquire) != ver) {
+        int hd = cfg_bool("TOTK_HD_RUMBLE") != 0;
+        int ready = 0;
+        if (hd) {
+            int st = atomic_load_explicit(&tbl_state, memory_order_acquire);
+            if (st == 0) {
+                plat_mutex_lock(&init_lock);
+                st = atomic_load_explicit(&tbl_state, memory_order_relaxed);
+                if (st == 0) {
+                    static const uint8_t probe = 0;
+                    int has_tbl = rh_sound_table_add_bars(&probe, 1) < 0;
+                    if (has_tbl) rh_sound_table_rules(TOTK_SOUND_RULES);
+                    st = has_tbl ? 2 : 1;
+                    atomic_store_explicit(&tbl_state, st, memory_order_release);
+                }
+                plat_mutex_unlock(&init_lock);
+            }
+            ready = (st == 2);
+        }
+        atomic_store_explicit(&on, hd && ready, memory_order_relaxed);
+        atomic_store_explicit(&seen, ver, memory_order_release);
+    }
+    return atomic_load_explicit(&on, memory_order_relaxed);
+#else
+    return 0;
+#endif
+}
+
 static int ci_str_has(const char *haystack, const char *needle) {
     size_t nlen = strlen(needle);
     for (; *haystack; haystack++)
@@ -89,20 +145,28 @@ static uint64_t fnv1a32(const uint8_t *p) {
 
 // A table seen under several categories keeps music or voice over effects: one sample shared by a voice line and an
 // effect bank follows the voice setting.
-static void register_coef32(const uint8_t *coef, int cat) {
-    if (cat <= AUDIO_CAT_UNKNOWN || cat > AUDIO_CAT_VOICE || all_zero32(coef)) return;
+static void register_coef32(const uint8_t *coef, int cat, int rh, uint32_t crc) {
+    int valid_cat = (cat > AUDIO_CAT_UNKNOWN && cat <= AUDIO_CAT_VOICE);
+    if ((!valid_cat && rh <= 0 && crc == 0) || all_zero32(coef)) return;
     uint64_t h = fnv1a32(coef);
     for (uint32_t step = 0; step < COEF_PROBES; step++) {
         Coef *e = &coefs[((uint32_t)h + step) & (COEF_CAP - 1)];
         uint64_t cur = atomic_load_explicit(&e->hash, memory_order_acquire);
         if (cur == 0 && atomic_compare_exchange_strong_explicit(&e->hash, &cur, h, memory_order_acq_rel,
                                                                 memory_order_acquire)) {
-            atomic_store_explicit(&e->cat, (uint8_t)cat, memory_order_release);
-            atomic_fetch_add_explicit(&coef_count[cat], 1, memory_order_relaxed);
+            if (rh > 0) atomic_store_explicit(&e->rh, (uint8_t)rh, memory_order_relaxed);
+            if (crc != 0) atomic_store_explicit(&e->rh_crc, crc, memory_order_relaxed);
+            atomic_store_explicit(&e->cat, (uint8_t)(valid_cat ? cat : AUDIO_CAT_UNKNOWN), memory_order_release);
+            if (valid_cat) atomic_fetch_add_explicit(&coef_count[cat], 1, memory_order_relaxed);
             return;
         }
         if (cur == h) {
-            if (cat != AUDIO_CAT_SFX) atomic_store_explicit(&e->cat, (uint8_t)cat, memory_order_release);
+            if (valid_cat && (cat != AUDIO_CAT_SFX || atomic_load_explicit(&e->cat, memory_order_relaxed) == 0)) {
+                uint8_t prev = atomic_exchange_explicit(&e->cat, (uint8_t)cat, memory_order_release);
+                if (prev == 0) atomic_fetch_add_explicit(&coef_count[cat], 1, memory_order_relaxed);
+            }
+            if (rh > 0) atomic_store_explicit(&e->rh, (uint8_t)rh, memory_order_release);
+            if (crc != 0) atomic_store_explicit(&e->rh_crc, crc, memory_order_release);
             return;
         }
     }
@@ -125,8 +189,9 @@ int audio_cat_lookup_coef(uint64_t extra_addr, uint64_t extra_size) {
 
 // BWAV: "BWAV", channel count at 0x0E, then 0x4C-byte channel infos from 0x10: codec u16 (1 = DSP-ADPCM) and the 16
 // ADPCM coefficients at +0x10.
-void audio_cat_scan_bwav(const void *data, uint64_t size, int cat) {
-    if (!data || size < 0x40 || cat <= AUDIO_CAT_UNKNOWN) return;
+static void scan_bwav_ex(const void *data, uint64_t size, int cat, int rh, uint32_t crc) {
+    if (!data || size < 0x40) return;
+    if (cat <= AUDIO_CAT_UNKNOWN && rh <= 0 && crc == 0) return;
     const uint8_t *b = data;
     uint32_t magic;
     uint16_t nch;
@@ -138,8 +203,13 @@ void audio_cat_scan_bwav(const void *data, uint64_t size, int cat) {
         if (at + 0x30 > size) break;
         uint16_t codec;
         memcpy(&codec, b + at, 2);
-        if (codec == 1) register_coef32(b + at + 0x10, cat);
+        if (codec == 1) register_coef32(b + at + 0x10, cat, rh, crc);
     }
+}
+
+void audio_cat_scan_bwav(const void *data, uint64_t size, int cat) {
+    if (cat <= AUDIO_CAT_UNKNOWN) return;
+    scan_bwav_ex(data, size, cat, 0, 0);
 }
 
 // Every sound bank and stream of the game is under Sound/Resource/ (Sound/Resource/*.bars.zs, Sound/Resource/Stream/
@@ -156,15 +226,18 @@ int audio_cat_from_path(const char *path) {
     return AUDIO_CAT_SFX;
 }
 
-void audio_cat_tag_range(uint64_t addr, uint64_t size, int cat) {
-    if (!addr || !size || cat <= AUDIO_CAT_UNKNOWN || cat > AUDIO_CAT_VOICE) return;
+static void tag_range_ex(uint64_t addr, uint64_t size, int cat, int rh, uint32_t rh_crc) {
+    int valid_cat = (cat > AUDIO_CAT_UNKNOWN && cat <= AUDIO_CAT_VOICE);
+    if (!addr || !size || (!valid_cat && rh <= 0 && rh_crc == 0)) return;
     plat_mutex_lock(&range_lock);
     // A stream refills the same buffers: the same range read again only changes its category.
     uint32_t depth = range_head < 64 ? range_head : 64;
     for (uint32_t k = 0; k < depth; k++) {
         Range *r = &ranges[(range_head - 1 - k) & (RANGE_CAP - 1)];
-        if (r->start == addr && r->end == addr + size) {
-            r->cat = (uint8_t)cat;
+        if (r->start == addr && r->end == addr + size && (!valid_cat || r->cat != AUDIO_CAT_UNKNOWN)) {
+            if (valid_cat) r->cat = (uint8_t)cat;
+            if (rh > 0) r->rh = (uint8_t)rh;
+            if (rh_crc != 0) r->rh_crc = rh_crc;
             plat_mutex_unlock(&range_lock);
             return;
         }
@@ -172,10 +245,17 @@ void audio_cat_tag_range(uint64_t addr, uint64_t size, int cat) {
     Range *r = &ranges[range_head & (RANGE_CAP - 1)];
     r->start = addr;
     r->end = addr + size;
-    r->cat = (uint8_t)cat;
+    r->cat = (uint8_t)(valid_cat ? cat : AUDIO_CAT_UNKNOWN);
+    r->rh = (uint8_t)(rh > 0 ? rh : 0);
+    r->rh_crc = rh_crc;
     range_head++;
     plat_mutex_unlock(&range_lock);
     atomic_fetch_add_explicit(&range_count, 1, memory_order_relaxed);
+}
+
+void audio_cat_tag_range(uint64_t addr, uint64_t size, int cat) {
+    if (cat <= AUDIO_CAT_UNKNOWN || cat > AUDIO_CAT_VOICE) return;
+    tag_range_ex(addr, size, cat, 0, 0);
 }
 
 // The newest range holding addr; newer loads into reused memory win over older ones.
@@ -186,7 +266,7 @@ int audio_cat_lookup(uint64_t addr) {
     uint32_t n = range_head < RANGE_CAP ? range_head : RANGE_CAP;
     for (uint32_t k = 0; k < n; k++) {
         const Range *r = &ranges[(range_head - 1 - k) & (RANGE_CAP - 1)];
-        if (addr >= r->start && addr < r->end) {
+        if (r->cat && addr >= r->start && addr < r->end) {
             cat = r->cat;
             break;
         }
@@ -195,31 +275,73 @@ int audio_cat_lookup(uint64_t addr) {
     return cat;
 }
 
+int audio_cat_lookup_rh(uint64_t extra_addr, uint64_t extra_size, uint64_t addr, uint32_t *crc_out) {
+    if (crc_out) *crc_out = 0;
+    if (extra_addr && extra_size >= 32 && extra_addr < RT_ADDRESS_LIMIT && mem_guest_readable(extra_addr, 32)) {
+        const uint8_t *p = (const uint8_t *)(uintptr_t)extra_addr;
+        if (!all_zero32(p)) {
+            uint64_t h = fnv1a32(p);
+            for (uint32_t step = 0; step < COEF_PROBES; step++) {
+                Coef *e = &coefs[((uint32_t)h + step) & (COEF_CAP - 1)];
+                uint64_t cur = atomic_load_explicit(&e->hash, memory_order_acquire);
+                if (cur == h) {
+                    if (crc_out) *crc_out = atomic_load_explicit(&e->rh_crc, memory_order_acquire);
+                    return (int)atomic_load_explicit(&e->rh, memory_order_acquire);
+                }
+                if (cur == 0) break;
+            }
+        }
+    }
+    if (!addr) return 0;
+    int rh = 0;
+    plat_mutex_lock_shared(&range_lock);
+    uint32_t n = range_head < RANGE_CAP ? range_head : RANGE_CAP;
+    for (uint32_t k = 0; k < n; k++) {
+        const Range *r = &ranges[(range_head - 1 - k) & (RANGE_CAP - 1)];
+        if ((r->rh || r->rh_crc) && addr >= r->start && addr < r->end) {
+            rh = r->rh;
+            if (crc_out) *crc_out = r->rh_crc;
+            break;
+        }
+    }
+    plat_mutex_unlock_shared(&range_lock);
+    return rh;
+}
+
 // BARS: "BARS", entry count at 0x0C, then count CRC32 name hashes and count (AMTA offset, BWAV offset) pairs. The AMTA
 // block holds the entry's name; music and voice names inside an effects bank (a boss bank with its BGM) get their own
 // category. ADPCM entries register their coefficients; other entries tag their bytes.
 void audio_cat_scan_bars(uint64_t dst, uint64_t size, int fallback_cat) {
     if (!dst || size < 16) return;
+    int cat_on = audio_cat_active();
+    int rh_on = audio_cat_rh_on();
+    if (!cat_on && !rh_on) return;
     atomic_fetch_add_explicit(&bars_count, 1, memory_order_relaxed);
-    if (fallback_cat != AUDIO_CAT_UNKNOWN) audio_cat_tag_range(dst, size, fallback_cat);
+    if (cat_on && fallback_cat != AUDIO_CAT_UNKNOWN) audio_cat_tag_range(dst, size, fallback_cat);
     const uint8_t *base = (const uint8_t *)(uintptr_t)dst;
     uint32_t count;
     memcpy(&count, base + 0x0C, 4);
     if (count > 16384 || 0x10ull + (uint64_t)count * 12ull > size) return;
+#ifdef _WIN32
+    if (rh_on) rh_sound_table_add_bars(base, (size_t)size);
+#endif
     const uint8_t *pairs = base + 0x10 + (uint64_t)count * 4;
     for (uint32_t k = 0; k < count; k++) {
         uint32_t amta_off, bwav_off;
         memcpy(&amta_off, pairs + k * 8ull, 4);
         memcpy(&bwav_off, pairs + k * 8ull + 4, 4);
         if (bwav_off >= size) continue;
-        int cat = fallback_cat != AUDIO_CAT_UNKNOWN ? fallback_cat : AUDIO_CAT_SFX;
-        if (amta_off < size) {
-            uint64_t limit = size - amta_off < 512 ? size - amta_off : 512;
-            const char *a = (const char *)(base + amta_off);
-            for (uint64_t s = 0; s + 4 <= limit; s++) {
-                if (!memcmp(a + s, "BGM_", 4)) { cat = AUDIO_CAT_MUSIC; break; }
-                if (!memcmp(a + s, "Vo_", 3) || !memcmp(a + s, "NV_", 3)) { cat = AUDIO_CAT_VOICE; break; }
-                if (s + 5 <= limit && !memcmp(a + s, "Voice", 5)) { cat = AUDIO_CAT_VOICE; break; }
+        int cat = AUDIO_CAT_UNKNOWN;
+        if (cat_on) {
+            cat = fallback_cat != AUDIO_CAT_UNKNOWN ? fallback_cat : AUDIO_CAT_SFX;
+            if (amta_off < size) {
+                uint64_t limit = size - amta_off < 512 ? size - amta_off : 512;
+                const char *a = (const char *)(base + amta_off);
+                for (uint64_t s = 0; s + 4 <= limit; s++) {
+                    if (!memcmp(a + s, "BGM_", 4)) { cat = AUDIO_CAT_MUSIC; break; }
+                    if (!memcmp(a + s, "Vo_", 3) || !memcmp(a + s, "NV_", 3)) { cat = AUDIO_CAT_VOICE; break; }
+                    if (s + 5 <= limit && !memcmp(a + s, "Voice", 5)) { cat = AUDIO_CAT_VOICE; break; }
+                }
             }
         }
         const uint8_t *w = base + bwav_off;
@@ -229,8 +351,19 @@ void audio_cat_scan_bars(uint64_t dst, uint64_t size, int fallback_cat) {
             memcpy(&magic, w, 4);
             memcpy(&codec, w + 0x10, 2);
         }
-        if (magic == 0x56415742u) audio_cat_scan_bwav(w, size - bwav_off, cat);
-        if (cat == fallback_cat || (magic == 0x56415742u && codec == 1)) continue;
+        int rh = 0;
+        uint32_t rh_crc = 0;
+        int valid_bwav = (magic == 0x56415742u);
+#ifdef _WIN32
+        if (rh_on && valid_bwav) {
+            memcpy(&rh_crc, w + 0x08, 4);
+            rh = rh_sound_classify(w, (size_t)(size - bwav_off));
+        }
+#endif
+        if (valid_bwav) scan_bwav_ex(w, size - bwav_off, cat, rh, rh_crc);
+        int need_cat_range = cat_on && cat != fallback_cat;
+        int need_rh_range = rh_on && (rh != 0 || rh_crc != 0);
+        if ((!need_cat_range && !need_rh_range) || (valid_bwav && codec == 1)) continue;
         // The entry ends where the next BWAV starts: one pass over the offsets, only for the few entries tagged here.
         uint64_t next = size;
         for (uint32_t j = 0; j < count; j++) {
@@ -238,7 +371,8 @@ void audio_cat_scan_bars(uint64_t dst, uint64_t size, int fallback_cat) {
             memcpy(&o, pairs + j * 8ull + 4, 4);
             if (o > bwav_off && o < next) next = o;
         }
-        audio_cat_tag_range(dst + bwav_off, next - bwav_off, cat);
+        tag_range_ex(dst + bwav_off, next - bwav_off, need_cat_range ? cat : AUDIO_CAT_UNKNOWN,
+                     rh_on ? rh : 0, rh_on ? rh_crc : 0);
     }
 }
 

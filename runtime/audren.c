@@ -87,6 +87,12 @@ static void voice_reset(ServerVoice *v) {
     memset(&v->adpcm, 0, sizeof v->adpcm);
     memset(v->biquad_state, 0, sizeof v->biquad_state);
     v->cat = 0;
+    v->rh = 0;
+    v->rh_crc = 0;
+    v->rh_seen = 0;
+    v->rh_dev = 0;
+    v->rh_address = 0;
+    v->rh_extra = 0;
 }
 
 static void update_voice(AudioRenderer *r, const AudrenVoiceIn *in) {

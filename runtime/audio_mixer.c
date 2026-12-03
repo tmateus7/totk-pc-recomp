@@ -31,7 +31,13 @@
 #include "audio_cat.h"
 #include "audren.h"
 #include "host.h"
+#include "input.h"
 #include "ipc.h"
+#include "sysinfo.h"
+#include "totk_trigger.h"
+#ifdef _WIN32
+#include "renhdrum_recomp_bridge.h"
+#endif
 
 #define MAX_FRAME 1024
 #define RING_FRAMES 16384            // output frames, about 340 ms at 48 kHz
@@ -144,6 +150,184 @@ static void category_report(void) {
     memset(cat_counts, 0, sizeof cat_counts);
     cat_by_coef = cat_by_range = cat_ns = 0;
 }
+
+#ifdef _WIN32
+#define RH_SND_LOG_CAP 4096
+typedef struct {
+    uint32_t crc;
+    uint64_t count;
+    uint8_t cls;
+} RhSndLogEntry;
+
+static PlatMutex rh_log_lock = PLAT_MUTEX_INIT;
+static RhSndLogEntry rh_log_entries[RH_SND_LOG_CAP];
+static int rh_log_entry_n;
+static uint64_t rh_log_pushed_frames;
+static uint64_t rh_log_class_counts[16];
+static int rh_log_env = -1;
+static int rh_log_atexit_set;
+static int rh_log_reported_any;
+static int rh_log_snd_lines;
+
+static const char *rh_class_name(int cls) {
+    switch (cls) {
+    case RENHDRUM_SND_DEVICE: return "DEVICE";
+    case RENHDRUM_SND_WEAPON: return "WEAPON";
+    case RENHDRUM_SND_HIT: return "HIT";
+    case RENHDRUM_SND_PICKUP: return "PICKUP";
+    case RENHDRUM_SND_UI: return "UI";
+    case RENHDRUM_SND_ALERT: return "ALERT";
+    case RENHDRUM_SND_ENV: return "ENV";
+    case RENHDRUM_SND_INSTRUMENT: return "INSTRUMENT";
+    case RENHDRUM_SND_RACE: return "RACE";
+    case RENHDRUM_SND_DRIFT: return "DRIFT";
+    default: return "NONE";
+    }
+}
+
+static int rh_snd_log_enabled(void) {
+    if (rh_log_env < 0) {
+        const char *e = getenv("TOTK_RH_SND_LOG");
+        rh_log_env = (e && !strcmp(e, "2")) ? 2 : (e && !strcmp(e, "1")) ? 1 : 0;
+    }
+    return rh_log_env;
+}
+
+static int rh_snd_entry_cmp(const void *a, const void *b) {
+    const RhSndLogEntry *ea = a, *eb = b;
+    if (eb->count > ea->count) return 1;
+    if (eb->count < ea->count) return -1;
+    if (ea->crc < eb->crc) return -1;
+    if (ea->crc > eb->crc) return 1;
+    return 0;
+}
+
+static void rh_snd_write_file(void) {
+    if (!rh_snd_log_enabled()) return;
+    static RhSndLogEntry snap[RH_SND_LOG_CAP];
+    int n = 0;
+    plat_mutex_lock(&rh_log_lock);
+    n = rh_log_entry_n;
+    if (n > 0) memcpy(snap, rh_log_entries, (size_t)n * sizeof snap[0]);
+    plat_mutex_unlock(&rh_log_lock);
+
+    qsort(snap, (size_t)n, sizeof snap[0], rh_snd_entry_cmp);
+
+    char dir[PLAT_PATH_MAX * 3];
+    char path[PLAT_PATH_MAX * 3 + 32];
+    if (sysinfo_log_folder(dir, sizeof dir))
+        snprintf(path, sizeof path, "%s/rh-sounds.txt", dir);
+    else
+        snprintf(path, sizeof path, "rh-sounds.txt");
+
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    for (int i = 0; i < n; i++) {
+        char name[256];
+        if (rh_sound_name_of(snap[i].crc, name, sizeof name) <= 0 || !name[0])
+            snprintf(name, sizeof name, "crc_%08x", snap[i].crc);
+        fprintf(f, "%llu  %s  %s\n", (unsigned long long)snap[i].count, name, rh_class_name(snap[i].cls));
+    }
+    fclose(f);
+}
+
+static void rh_snd_log_report_locked(void) {
+    rt_log("rh audio: pushed %llu frames, voices by class NONE=%llu DEVICE=%llu WEAPON=%llu HIT=%llu PICKUP=%llu "
+           "UI=%llu ALERT=%llu ENV=%llu INSTRUMENT=%llu RACE=%llu DRIFT=%llu",
+           (unsigned long long)rh_log_pushed_frames,
+           (unsigned long long)rh_log_class_counts[RENHDRUM_SND_NONE],
+           (unsigned long long)rh_log_class_counts[RENHDRUM_SND_DEVICE],
+           (unsigned long long)rh_log_class_counts[RENHDRUM_SND_WEAPON],
+           (unsigned long long)rh_log_class_counts[RENHDRUM_SND_HIT],
+           (unsigned long long)rh_log_class_counts[RENHDRUM_SND_PICKUP],
+           (unsigned long long)rh_log_class_counts[RENHDRUM_SND_UI],
+           (unsigned long long)rh_log_class_counts[RENHDRUM_SND_ALERT],
+           (unsigned long long)rh_log_class_counts[RENHDRUM_SND_ENV],
+           (unsigned long long)rh_log_class_counts[RENHDRUM_SND_INSTRUMENT],
+           (unsigned long long)rh_log_class_counts[RENHDRUM_SND_RACE],
+           (unsigned long long)rh_log_class_counts[RENHDRUM_SND_DRIFT]);
+    rh_log_pushed_frames = 0;
+    memset(rh_log_class_counts, 0, sizeof rh_log_class_counts);
+    rh_log_reported_any = 1;
+}
+
+static void rh_snd_on_exit(void) {
+    if (!rh_snd_log_enabled()) return;
+    static _Atomic int flushed;
+    if (atomic_exchange_explicit(&flushed, 1, memory_order_acq_rel)) return;
+    plat_mutex_lock(&rh_log_lock);
+    if (!rh_log_reported_any || rh_log_pushed_frames > 0) rh_snd_log_report_locked();
+    plat_mutex_unlock(&rh_log_lock);
+    rh_snd_write_file();
+}
+
+void audio_mixer_rh_flush(void) {
+    rh_snd_on_exit();
+}
+
+static void rh_snd_record_play(uint32_t crc, const char *name, int cls, float near, int pad) {
+    int mode = rh_snd_log_enabled();
+    if (!mode) return;
+    int emit_snd = 0;
+    plat_mutex_lock(&rh_log_lock);
+    if (!rh_log_atexit_set) {
+        rh_log_atexit_set = 1;
+        atexit(rh_snd_on_exit);
+    }
+    if (cls >= 0 && cls < 16) rh_log_class_counts[cls]++;
+    if (crc != 0) {
+        int found = 0;
+        for (int i = 0; i < rh_log_entry_n; i++) {
+            if (rh_log_entries[i].crc == crc) {
+                rh_log_entries[i].count++;
+                rh_log_entries[i].cls = (uint8_t)cls;
+                found = 1;
+                break;
+            }
+        }
+        if (!found && rh_log_entry_n < RH_SND_LOG_CAP) {
+            rh_log_entries[rh_log_entry_n++] = (RhSndLogEntry){.crc = crc, .count = 1, .cls = (uint8_t)cls};
+        }
+        if (mode >= 2 && rh_log_snd_lines < 20000) {
+            rh_log_snd_lines++;
+            emit_snd = 1;
+        }
+    }
+    plat_mutex_unlock(&rh_log_lock);
+    if (emit_snd) {
+        char fallback[32];
+        const char *display_name = (name && name[0]) ? name : (snprintf(fallback, sizeof fallback, "crc_%08x", crc), fallback);
+        uint64_t now = kern_now_ns();
+        uint64_t base = rt_guest_start_ns;
+        uint64_t ms = (base && now >= base) ? (now - base) / 1000000ull : 0;
+        rt_log("rh snd: %llu %s near=%.2f pad=%d", (unsigned long long)ms, display_name, near, pad);
+    }
+}
+
+static void rh_audio_report_tick(void) {
+    if (!rh_snd_log_enabled()) return;
+    static uint64_t next;
+    uint64_t now = kern_now_ns();
+    if (!next) {
+        plat_mutex_lock(&rh_log_lock);
+        if (!rh_log_atexit_set) {
+            rh_log_atexit_set = 1;
+            atexit(rh_snd_on_exit);
+        }
+        plat_mutex_unlock(&rh_log_lock);
+        next = now + 60000000000ull;
+        return;
+    }
+    if (now < next) return;
+    next = now + 60000000000ull;
+    plat_mutex_lock(&rh_log_lock);
+    rh_snd_log_report_locked();
+    plat_mutex_unlock(&rh_log_lock);
+    rh_snd_write_file();
+}
+#else
+void audio_mixer_rh_flush(void) {}
+#endif
 
 static unsigned audio_revision(const AudioRenderer *r) { unsigned byte = r->revision >> 24; return byte >= '0' ? byte - '0' : 0; }
 static void report_once(Mixer *m, unsigned bit, const char *msg, int value) {
@@ -988,6 +1172,69 @@ static void mix_circular_sink(AudioRenderer *r,int id) {
 }
 uint32_t audio_mixer_sink_written(AudioRenderer *r,int id) {Mixer *m=r->mixer;return m?m->sink_written[id]:0;}
 
+#ifdef _WIN32
+static float voice_near_gain(AudioRenderer *r, const Mixer *m, const ServerVoice *v, int cc) {
+    float max_mix = 0.0f;
+    if (v->in.splitter_id != SPLITTER_UNUSED && v->in.splitter_id < (uint32_t)m->nsplit) {
+        const SplitInfo *s = &m->split[v->in.splitter_id];
+        for (int c = 0; c < cc; c++) {
+            for (int k = c; k < s->ndest; k += cc) {
+                const SplitDest *d = &m->dest[s->ids[k]];
+                if (!d->used || !mix_valid(r, d->dest)) continue;
+                for (int b = 0; b < r->mixes[d->dest].buffer_count && b < 24; b++) {
+                    float g = fabsf(d->vol[b]);
+                    if (g > max_mix) max_mix = g;
+                }
+            }
+        }
+    } else if (mix_valid(r, v->in.mix_id)) {
+        for (int c = 0; c < cc; c++) {
+            int32_t id = v->in.channel_ids[c];
+            if (id < 0 || id >= r->param.voice_count * 6) continue;
+            const AudrenChannelIn *ch = &r->channels[id];
+            for (int b = 0; b < r->mixes[v->in.mix_id].buffer_count && b < 24; b++) {
+                float g = fabsf(ch->mix[b]);
+                if (g > max_mix) max_mix = g;
+            }
+        }
+    }
+    return fabsf(v->in.volume) * max_mix;
+}
+
+static int voice_rh(AudioRenderer *r, const Mixer *m, ServerVoice *v, int cc, uint64_t now_ns) {
+    uint64_t addr = v->buffers[v->index].address, extra = v->in.extra_address;
+    if (v->rh_seen && v->rh_address == addr && v->rh_extra == extra) return v->rh;
+    uint32_t crc = 0;
+    int raw_rh = audio_cat_lookup_rh(extra, v->in.extra_size, addr, &crc);
+    char name[256] = "";
+    if (crc != 0 && rh_sound_name_of(crc, name, sizeof name) <= 0) name[0] = '\0';
+    uint8_t dev = RH_DEV_NONE;
+    if (name[0]) {
+        if (strncmp(name, "SpObj_FlameThrower_", 19) == 0)
+            dev = RH_DEV_FLAME;
+        else if (strncmp(name, "SpObj_Cannon_ChargeFirst", 24) == 0)
+            dev = RH_DEV_CHARGE;
+        else if (strncmp(name, "SpObj_Cannon_Launch", 19) == 0)
+            atomic_store_explicit(&g_rh_cannon_launch_ns, now_ns, memory_order_release);
+    }
+    float near = voice_near_gain(r, m, v, cc);
+    int is_bow = name[0] && (strncmp(name, "Bow_", 4) == 0 || strstr(name, "Arrow_") != NULL);
+    int is_player_hit = name[0] && strncmp(name, "Hit_Player_", 11) == 0;
+    int bow_recent = (is_bow && (raw_rh == RENHDRUM_SND_WEAPON || raw_rh == RENHDRUM_SND_HIT))
+                         ? input_player_bow_recent()
+                         : 0;
+    int rh = rh_pad_gate(raw_rh, is_bow, bow_recent, is_player_hit, near);
+    v->rh = (uint8_t)rh;
+    v->rh_crc = crc;
+    v->rh_dev = dev;
+    v->rh_address = addr;
+    v->rh_extra = extra;
+    v->rh_seen = 1;
+    rh_snd_record_play(crc, name, rh, near, rh != 0 ? 1 : 0);
+    return rh;
+}
+#endif
+
 void audio_mixer_render(AudioRenderer *r, double seconds) {
     (void)seconds;
     Mixer *m = r->mixer; if (!m) return;
@@ -999,12 +1246,22 @@ void audio_mixer_render(AudioRenderer *r, double seconds) {
 
     float (*vs)[MAX_FRAME]=m->voice_scratch,*filtered=m->filter_scratch;
     const int by_category = audio_cat_active();   // the defaults (all 100) skip the category lookups
+    const int rh_on = audio_cat_rh_on();
     if (by_category) category_report();
+#ifdef _WIN32
+    uint64_t rh_now_ns = 0;
+    if (rh_on) {
+        rh_audio_report_tick();
+        rh_now_ns = kern_now_ns();
+    }
+#else
+    (void)rh_on;
+#endif
     for (int i = 0; i < r->param.voice_count; i++) {
         ServerVoice *v = &r->voices[i];
         if (!v->in.in_use || v->state != SV_STARTED || !v->in.sample_rate || !v->valid[v->index]) continue;
         int cc = (int)v->in.channel_count; if (cc < 1 || cc > 6) { report_once(m, 2, "voice channel count unsupported", cc); continue; }
-        const float vvol = by_category ? v->in.volume * category_volume(voice_category(v)) : v->in.volume;
+        float vvol = by_category ? v->in.volume * category_volume(voice_category(v)) : v->in.volume;
         voice_render(r, v, vs, frames);
         for (int f = 0; f < 2; f++) if (v->in.biquads[f].enable) {
             const AudrenBiquad *b = &v->in.biquads[f];
@@ -1024,6 +1281,38 @@ void audio_mixer_render(AudioRenderer *r, double seconds) {
                 }
             }
         }
+#ifdef _WIN32
+        if (rh_on) {
+            int rh = voice_rh(r, m, v, cc, rh_now_ns);
+            if (v->rh_dev == RH_DEV_FLAME)
+                atomic_store_explicit(&g_rh_flame_ns, rh_now_ns, memory_order_release);
+            else if (v->rh_dev == RH_DEV_CHARGE)
+                atomic_store_explicit(&g_rh_cannon_charge_ns, rh_now_ns, memory_order_release);
+            if (rh != RENHDRUM_SND_NONE) {
+                int mask = rh_game_audio_route(rh);
+                if (mask & RENHDRUM_ROUTE_PAD) {
+                    float mono[MAX_FRAME];
+                    const float inv_cc = v->in.volume / (float)cc;
+                    if (cc == 1) {
+                        for (int k = 0; k < frames; k++) mono[k] = vs[0][k] * v->in.volume;
+                    } else {
+                        for (int k = 0; k < frames; k++) {
+                            float sum = 0.0f;
+                            for (int c = 0; c < cc; c++) sum += vs[c][k];
+                            mono[k] = sum * inv_cc;
+                        }
+                    }
+                    rh_game_audio_push((uint32_t)(i + 1), rh, mono, (size_t)frames, 1, (int)r->param.sample_rate);
+                    if (rh_snd_log_enabled()) {
+                        plat_mutex_lock(&rh_log_lock);
+                        rh_log_pushed_frames += (uint64_t)frames;
+                        plat_mutex_unlock(&rh_log_lock);
+                    }
+                }
+                if (!(mask & RENHDRUM_ROUTE_MAIN)) vvol = 0.0f;
+            }
+        }
+#endif
         if (v->in.splitter_id != SPLITTER_UNUSED && v->in.splitter_id < (uint32_t)m->nsplit) {
             const SplitInfo *s = &m->split[v->in.splitter_id];
             for (int c = 0; c < cc; c++) for (int k = c; k < s->ndest; k += cc) {

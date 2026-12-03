@@ -237,10 +237,11 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
         fs_save_flush();
         vk_pipeline_save();
         playtime_save();
+        input_record_save();
         prof_write();
         fflush(NULL);
         if (svc_test_exit_hook) return svc_test_exit_hook(0);
-        input_haptics_stop();
+        input_shutdown();
         plat_exit(0);
     }
     }

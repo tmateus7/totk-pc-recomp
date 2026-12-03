@@ -236,10 +236,11 @@ static void decode(Cpu *c, uint64_t dict, uint64_t dict_size, uint64_t ddict, ui
     }
     c->x[0] = r;
     count(size, r, kern_now_ns() - t0);
-    // A sound bank (BARS) for the music / effects / voice volumes (audio_cat.c); its compressed bytes were tagged
-    // by the RomFS read, which gives the bank's category.
-    if (r >= 16 && !memcmp((const void *)(uintptr_t)dst, "BARS", 4) && audio_cat_active())
-        audio_cat_scan_bars(dst, (uint64_t)r, audio_cat_lookup(src));
+    // A sound bank (BARS) for the music / effects / voice volumes and RenHDrum sound classes (audio_cat.c); its
+    // compressed bytes were tagged by the RomFS read, which gives the bank's category.
+    int cat_on = audio_cat_active();
+    if (r >= 16 && !memcmp((const void *)(uintptr_t)dst, "BARS", 4) && (cat_on || audio_cat_rh_on()))
+        audio_cat_scan_bars(dst, (uint64_t)r, cat_on ? audio_cat_lookup(src) : AUDIO_CAT_UNKNOWN);
 }
 
 static void host_multiframe(Cpu *c) { decode(c, c->x[5], c->x[6], c->x[7], GUEST_MULTIFRAME, 8); }
