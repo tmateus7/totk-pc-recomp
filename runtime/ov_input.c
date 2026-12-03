@@ -208,10 +208,9 @@ static void rumble_cfg(void) {
     rumble_curve = cfg_float("TOTK_RUMBLE_CURVE", 0.2f, 1.5f);
     int hd_on = cfg_bool("TOTK_HD_RUMBLE");
     input_hd_set_enabled(hd_on);
-    int trig = input_rumble_triggers_enabled();
     if (!plat_xchg32(&rumble_cfg_logged, 1))
-        rt_log("hid: rumble strength %.0f%%, curve %.2f, triggers %s, hd rumble %s", rumble_strength * 100, rumble_curve,
-               trig ? "on" : "off", hd_on ? "on" : "off");
+        rt_log("hid: rumble strength %.0f%%, curve %.2f, hd rumble %s", rumble_strength * 100, rumble_curve,
+               hd_on ? "on" : "off");
 }
 static uint16_t motor(float a) { return rumble_motor(a, rumble_curve, rumble_strength); }
 

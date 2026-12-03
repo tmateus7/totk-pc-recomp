@@ -595,6 +595,18 @@ void movie_tick(Cpu *c) {
     fire(c, &s);
 }
 
+int movie_playing(void) {
+    if (!__atomic_load_n(&g_count, __ATOMIC_ACQUIRE)) return 0;
+    int playing = 0;
+    plat_mutex_lock_shared(&g_lock);
+    for (int i = 0; i < MAX_MOVIES && !playing; i++) {
+        Movie *m = g_movies[i];
+        if (m && __atomic_load_n(&m->started, __ATOMIC_RELAXED)) playing = 1;
+    }
+    plat_mutex_unlock_shared(&g_lock);
+    return playing;
+}
+
 int movie_stats(uint64_t obj, MovieStats *out) {
     Movie *m = find(obj);
     if (!m) return 0;

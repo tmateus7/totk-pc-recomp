@@ -189,15 +189,35 @@ enum { SM_COUNT = 0x8, SM_SCREENS = 0x10 };
 #define DIALOGUE_SCREEN "MessageDialog_00"   // the box a character's lines and the game's messages are shown in
 #define DIALOGUE_GAP_MS 500                  // how long after the box closed a click is still the dialogue's
 static uint64_t dialogue_scr;                // game thread only
-static int map_open(int *strip, int *camera) {
+static uint64_t hud_scr, load_fade_scr, event_fade_scr, pouch_scr, app_bg_scr;
+static uint64_t app_pad_scr, app_map_scr, cam_ptr_scr, shortcut_scr, wheel_scr, auto_scr;
+static int hud_ever_seen;
+
+static int cached_screen_open(uint64_t *slot, const char *expected) {
+    uint64_t scr = *slot;
+    if (!scr) return 0;
+    if (!game_object(scr, SCR_REQUEST + 1)) { *slot = 0; return 0; }
+    if (rd8(scr + SCR_STATE) != SCR_OPENED) return 0;
+    char nm[48];
+    layout_name(scr, nm, sizeof nm);
+    if (strcmp(nm, expected)) { *slot = 0; return 0; }
+    return 1;
+}
+
+static void refresh_screen_cache_100ms(uint64_t now, int log_verbose) {
+    static uint64_t scan_at;
+    if (scan_at && now - scan_at < 100 && !log_verbose) return;
+    static uint64_t log_at;
+    if (log_verbose && scan_at && now - scan_at < 100 && (!log_at || now - log_at < 100)) return;
+    scan_at = now;
+    if (log_verbose) log_at = now;
     uint64_t sm = screen_mgr();
-    if (!sm) return 0;
+    if (!sm) return;
     int32_t n = (int32_t)rd32(sm + SM_COUNT);
     uint64_t arr = rd64(sm + SM_SCREENS);
-    *strip = *camera = 0;
-    if (n <= 0 || n > 1024 || !ok_at(arr, 8ull * (uint64_t)n)) return 0;
-    const char *e = cfg_get("TOTK_MENU_CURSOR_LOG");
-    int verbose = e && !strcmp(e, "1"), pad = 0, map = 0, bg = 0, pointer = 0;
+    if (n <= 0 || n > 1024 || !ok_at(arr, 8ull * (uint64_t)n)) return;
+    const char *e = log_verbose ? cfg_get("TOTK_MENU_CURSOR_LOG") : NULL;
+    int verbose = e && !strcmp(e, "1");
     char list[1024];
     size_t len = 0;
     uint64_t h = 1469598103934665603ull;
@@ -206,12 +226,18 @@ static int map_open(int *strip, int *camera) {
         if (!game_object(scr, SCR_REQUEST + 1) || rd8(scr + SCR_STATE) != SCR_OPENED) continue;
         char nm[48];
         layout_name(scr, nm, sizeof nm);
-        pad |= !strcmp(nm, "AppMenuOverlay_00");
-        map |= !strcmp(nm, "AppMap_00");
-        bg |= !strcmp(nm, "AppMenuBG_00");
-        if (!strcmp(nm, DIALOGUE_SCREEN)) dialogue_scr = scr;
-        pointer |= !strcmp(nm, "CameraPointer_00");
-        *strip |= !strcmp(nm, "ShortCut_00");
+        if (!strcmp(nm, "PlayerStatus_00")) hud_scr = scr;
+        else if (!strcmp(nm, "LoadingFade_00")) load_fade_scr = scr;
+        else if (!strcmp(nm, "EventFade_00")) event_fade_scr = scr;
+        else if (!strcmp(nm, "Pouch_00")) pouch_scr = scr;
+        else if (!strcmp(nm, "AppMenuBG_00")) app_bg_scr = scr;
+        else if (!strcmp(nm, DIALOGUE_SCREEN)) dialogue_scr = scr;
+        else if (!strcmp(nm, "AppMenuOverlay_00")) app_pad_scr = scr;
+        else if (!strcmp(nm, "AppMap_00")) app_map_scr = scr;
+        else if (!strcmp(nm, "CameraPointer_00")) cam_ptr_scr = scr;
+        else if (!strcmp(nm, "ShortCut_00")) shortcut_scr = scr;
+        else if (!strcmp(nm, "ShortCutMainItem_00")) wheel_scr = scr;
+        else if (!strcmp(nm, "AutoBuilder_00")) auto_scr = scr;
         if (!verbose) continue;
         for (const char *c = nm; *c; c++) h = (h ^ (uint8_t)*c) * 1099511628211ull;
         if (len < sizeof list - 64) len += (size_t)snprintf(list + len, sizeof list - len, "%s%s", len ? " " : "", nm);
@@ -219,6 +245,15 @@ static int map_open(int *strip, int *camera) {
     static uint64_t last;
     static int lines;
     if (verbose && h != last && lines < 200) last = h, lines++, rt_log("menu_cursor: open screens: %s", list);
+}
+
+static int map_open(int *strip, int *camera) {
+    refresh_screen_cache_100ms(plat_now_ms(), 1);
+    int pad = cached_screen_open(&app_pad_scr, "AppMenuOverlay_00");
+    int map = cached_screen_open(&app_map_scr, "AppMap_00");
+    int bg = cached_screen_open(&app_bg_scr, "AppMenuBG_00");
+    int pointer = cached_screen_open(&cam_ptr_scr, "CameraPointer_00");
+    *strip = cached_screen_open(&shortcut_scr, "ShortCut_00");
     *camera = pad && pointer && !map && !bg;
     return pad && map && bg;
 }
@@ -226,14 +261,7 @@ static int map_open(int *strip, int *camera) {
 // box without the scan's 100 ms: the game keeps its screens, so the one found once is the one that opens the next time.
 // A screen that is no longer that layout (a reload built the screens again) is forgotten until a scan finds it.
 static int dialogue_shown(void) {
-    uint64_t scr = dialogue_scr;
-    if (!scr) return 0;
-    if (!game_object(scr, SCR_REQUEST + 1)) { dialogue_scr = 0; return 0; }
-    if (rd8(scr + SCR_STATE) != SCR_OPENED) return 0;
-    char nm[48];
-    layout_name(scr, nm, sizeof nm);
-    if (strcmp(nm, DIALOGUE_SCREEN)) { dialogue_scr = 0; return 0; }
-    return 1;
+    return cached_screen_open(&dialogue_scr, DIALOGUE_SCREEN);
 }
 static void layout_size(uint64_t scr, float *lw, float *lh) {
     *lw = 1920, *lh = 1080;
@@ -323,6 +351,7 @@ static volatile int32_t g_dialogue;  // a dialogue box is on screen and TOTK_DIA
 static volatile int32_t g_menu;      // a menu screen has the focus box, from either device (the scroll wheel's steps)
 static volatile int32_t g_strip;     // a D-pad strip's screen is open (the scroll wheel's steps along it)
 static volatile int32_t g_camera;    // the Purah Pad's camera is open (the scroll wheel zooms it)
+static volatile int32_t g_nonplay;   // 1.4.3 cutscene / fade / dialogue / menu / hidden HUD
 
 int menu_cursor_pointer(void) { return __atomic_load_n(&g_pointer, __ATOMIC_RELAXED); }
 int menu_cursor_map(void) { return __atomic_load_n(&g_map, __ATOMIC_RELAXED); }
@@ -330,6 +359,50 @@ int menu_cursor_dialogue(void) { return __atomic_load_n(&g_dialogue, __ATOMIC_RE
 int menu_cursor_menu(void) { return __atomic_load_n(&g_menu, __ATOMIC_RELAXED); }
 int menu_cursor_strip(void) { return __atomic_load_n(&g_strip, __ATOMIC_RELAXED); }
 int menu_cursor_camera(void) { return __atomic_load_n(&g_camera, __ATOMIC_RELAXED); }
+int menu_cursor_nonplay(void) { return __atomic_load_n(&g_nonplay, __ATOMIC_RELAXED); }
+
+static void update_nonplay_state(uint64_t now) {
+    if (!RT_V143) {
+        __atomic_store_n(&g_nonplay, 0, __ATOMIC_RELAXED);
+        return;
+    }
+    if (frame_step_world_us() < 0) {
+        hud_ever_seen = 0;
+        __atomic_store_n(&g_nonplay, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    uint64_t sm = screen_mgr();
+    if (!sm) {
+        __atomic_store_n(&g_nonplay, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    refresh_screen_cache_100ms(now, 0);
+    int hud_open = cached_screen_open(&hud_scr, "PlayerStatus_00");
+    if (hud_open) hud_ever_seen = 1;
+    int load_fade = cached_screen_open(&load_fade_scr, "LoadingFade_00");
+    int event_fade = cached_screen_open(&event_fade_scr, "EventFade_00");
+    int pouch = cached_screen_open(&pouch_scr, "Pouch_00");
+    int app_bg = cached_screen_open(&app_bg_scr, "AppMenuBG_00");
+    int msg = cached_screen_open(&dialogue_scr, DIALOGUE_SCREEN);
+    int shortcut = cached_screen_open(&shortcut_scr, "ShortCut_00");
+    int wheel = cached_screen_open(&wheel_scr, "ShortCutMainItem_00");
+    int autobuild = cached_screen_open(&auto_scr, "AutoBuilder_00");
+    int cam_ptr = cached_screen_open(&cam_ptr_scr, "CameraPointer_00");
+    int app_pad = cached_screen_open(&app_pad_scr, "AppMenuOverlay_00");
+    int app_map = cached_screen_open(&app_map_scr, "AppMap_00");
+    int scope = app_pad && app_map && !app_bg;
+    int gameplay_overlay = shortcut || wheel || autobuild || cam_ptr || scope;
+    Focus f = focus_now();
+    int focus_menu = 0;
+    if (f.screen) {
+        char nm[48] = "";
+        layout_name(f.screen, nm, sizeof nm);
+        focus_menu = !gameplay_screen(nm);
+    }
+    int nonplay = load_fade || event_fade || msg || pouch || app_bg || focus_menu ||
+                  (hud_ever_seen && !hud_open && !gameplay_overlay);
+    __atomic_store_n(&g_nonplay, nonplay, __ATOMIC_RELAXED);
+}
 
 static int enabled(void) {
     if (!RT_V143) return 0;
@@ -379,6 +452,8 @@ void menu_cursor_poll(uint64_t *buttons) {
         main_lo = MOD_MAIN_BASE, main_hi = MOD_MAIN_BASE + MAIN_SIZE;
         if (RT_V143) rt_log("menu_cursor: on for 1.4.3 (TOTK_MENU_CURSOR=0 turns it off)");
     }
+    uint64_t now = plat_now_ms();
+    update_nonplay_state(now);
     // The map zoom of the gameplay tweaks (gameplay_tweaks.c map_zoom_allowed) acts only on the map found here, so with
     // the menu cursor off and that zoom on, the map is still looked for, as the dialogue is for dialogue_click; the
     // pointer and the menus stay off (#1376).
@@ -393,7 +468,6 @@ void menu_cursor_poll(uint64_t *buttons) {
         return;
     }
     // The open screens are scanned every 100 ms, not at every pad read: each screen costs memory queries
-    uint64_t now = plat_now_ms();
     static uint64_t map_at;
     static int map, map_logged, dialogue_logged, strip, camera;
     if (!map_at || now - map_at >= 100) map_at = now, map = map_open(&strip, &camera);

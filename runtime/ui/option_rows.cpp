@@ -75,7 +75,7 @@ void opt_begin(const char *id, float scale) {
     avail.y -= g_bottom;
     ImGui::PushID(id);
     ImGui::BeginChild("##rows", ImVec2(avail.x * 0.58f, avail.y), ImGuiChildFlags_NavFlattened);
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 5 * scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 8 * scale));
 }
 
 void opt_end(void) {
@@ -290,29 +290,43 @@ bool opt_toggle_text(const char *id, const char *label, const char *desc, bool o
 }
 
 void opt_group_text(const char *title) {
-    ImGui::Dummy(ImVec2(0, 6 * g_scale));
+    ImGui::Dummy(ImVec2(0, 10 * g_scale));
+    ImVec2 sp = ImGui::GetCursorScreenPos();
+    float sw = ImGui::GetContentRegionAvail().x;
+    ImGui::GetWindowDrawList()->AddLine(sp, ImVec2(sp.x + sw, sp.y), IM_COL32(236, 194, 84, 70), 1.0f);
+    ImGui::Dummy(ImVec2(0, 5 * g_scale));
     ImGui::PushTextWrapPos(0);
     ImGui::TextColored(ImVec4(0.93f, 0.76f, 0.33f, 1), "%s", title);
     ImGui::PopTextWrapPos();
+    ImGui::Dummy(ImVec2(0, 2 * g_scale));
 }
 
 void opt_text_str(const char *text, bool warn) {
+    ImGui::Dummy(ImVec2(0, 2 * g_scale));
     ImGui::PushTextWrapPos(0);
     if (warn) ImGui::TextColored(ImVec4(0.95f, 0.66f, 0.40f, 1), "%s", text);
     else ImGui::TextUnformatted(text);
     ImGui::PopTextWrapPos();
+    ImGui::Dummy(ImVec2(0, 2 * g_scale));
 }
 
 void opt_group(UiTextId title) {
-    ImGui::Dummy(ImVec2(0, 6 * g_scale));
+    ImGui::Dummy(ImVec2(0, 10 * g_scale));
+    ImVec2 sp = ImGui::GetCursorScreenPos();
+    float sw = ImGui::GetContentRegionAvail().x;
+    ImGui::GetWindowDrawList()->AddLine(sp, ImVec2(sp.x + sw, sp.y), IM_COL32(236, 194, 84, 70), 1.0f);
+    ImGui::Dummy(ImVec2(0, 5 * g_scale));
     ImGui::TextColored(ImVec4(0.93f, 0.76f, 0.33f, 1), "%s", menu_text(title));
+    ImGui::Dummy(ImVec2(0, 2 * g_scale));
 }
 
 void opt_text(UiTextId text, bool warn) {
+    ImGui::Dummy(ImVec2(0, 2 * g_scale));
     ImGui::PushTextWrapPos(0);
     if (warn) ImGui::TextColored(ImVec4(0.95f, 0.66f, 0.40f, 1), "%s", menu_text(text));
     else ImGui::TextUnformatted(menu_text(text));
     ImGui::PopTextWrapPos();
+    ImGui::Dummy(ImVec2(0, 2 * g_scale));
 }
 
 bool opt_choice_list(const char *key, UiTextId label, const char *const *values, const char *const *names, int n,

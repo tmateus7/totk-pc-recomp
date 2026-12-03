@@ -1170,6 +1170,19 @@ static void hd_rumble_option_row(int idx, int scope_id, uint32_t active_dev, int
             dnote = menu_text(UI_MENU_HD_REQUIRES_PARENT);
         }
     }
+    if (!disabled && !strcmp(opt->key, "dualsense_hd_triggers") && !input_haptics_extended()) {
+        disabled = true;
+        dnote = menu_text(UI_MENU_HAPTICS_VANILLA);
+    }
+    if (!disabled && (opt->flags & RENHDRUM_OPT_NEEDS_GAME_AUDIO)) {
+        if (!input_haptics_extended()) {
+            disabled = true;
+            dnote = menu_text(UI_MENU_HAPTICS_VANILLA);
+        } else if (input_speaker_routing() == INPUT_SPEAKER_GAME) {
+            disabled = true;
+            dnote = menu_text(UI_MENU_SPEAKER_GAME);
+        }
+    }
 
     char vbuf[96] = "";
     const char *choice_ptrs[16] = {};
@@ -1224,6 +1237,7 @@ static void hd_rumble_option_row(int idx, int scope_id, uint32_t active_dev, int
 
 static bool hd_rumble_opt_supported(const RenHdcOption *o) {
     if (!o || !o->key) return false;
+    if (!strcmp(o->key, "dualsense_game_sounds")) return false;
     if ((o->flags & RENHDRUM_OPT_NEEDS_GAME_LAYER) && rt_game_version != 143) return false;
     return true;
 }
@@ -1313,7 +1327,7 @@ static bool hd_rumble_is_recommended(int count, bool master_on) {
     if (!master_on) return false;
     for (int i = 0; i < count; i++) {
         const RenHdcOption *o = rh_option_at(i);
-        if (!o || !o->key) continue;
+        if (!o || !o->key || !strcmp(o->key, "dualsense_game_sounds")) continue;
         int val = o->def;
         rh_option_get(o->key, &val);
         if (val != o->def) return false;
@@ -1330,9 +1344,25 @@ static void rows_hd_rumble(float scale) {
     bool master_off = !master_on;
     const char *master_note = menu_text(UI_MENU_OFF);
 
-    if (master_off) opt_disable_next_text(master_note);
-    if (opt_button("##hd_test_rumble", UI_MENU_HD_TEST, UI_MENU_HD_TEST_DESC) && master_on) {
+    if (opt_button("##hd_test_rumble", UI_MENU_HD_TEST, UI_MENU_HD_TEST_DESC)) {
         input_hd_test_rumble();
+    }
+    opt_slider("TOTK_RUMBLE_STRENGTH", UI_MENU_RUMBLE_STRENGTH, 0, 300, UI_MENU_RUMBLE_STRENGTH_DESC, 10, "%.0f %%");
+    opt_slider("TOTK_RUMBLE_CURVE", UI_MENU_RUMBLE_CURVE, 0.2f, 1.5f, UI_MENU_RUMBLE_CURVE_DESC, 0.05f, "%.2f");
+    if (master_off) opt_disable_next_text(master_note);
+    static const UiTextId haptics_modes[] = {UI_MENU_HAPTICS_EXTENDED, UI_MENU_HAPTICS_VANILLA};
+    if (opt_choice("TOTK_HAPTICS_MODE", UI_MENU_HAPTICS_MODE, haptics_modes, 2, UI_MENU_HAPTICS_MODE_DESC)) {
+        input_sync_speaker_routing();
+    }
+    if (master_off) opt_disable_next_text(master_note);
+    else if (!input_haptics_extended()) opt_disable_next_text(menu_text(UI_MENU_HAPTICS_VANILLA));
+    static const UiTextId speaker_modes[] = {
+        UI_MENU_SPEAKER_BOTH,
+        UI_MENU_SPEAKER_CONTROLLER,
+        UI_MENU_SPEAKER_GAME,
+    };
+    if (opt_choice("TOTK_SPEAKER_ROUTING", UI_MENU_SPEAKER_ROUTING, speaker_modes, 3, UI_MENU_SPEAKER_ROUTING_DESC)) {
+        input_sync_speaker_routing();
     }
 
     uint32_t active_dev = 0;
@@ -1375,7 +1405,7 @@ static void rows_hd_rumble(float scale) {
         opt_text(UI_MENU_HD_NO_CONTROLLER, false);
     }
 
-    ImGui::Dummy(ImVec2(0, 4 * scale));
+    ImGui::Dummy(ImVec2(0, 8 * scale));
     const ImGuiStyle &st = ImGui::GetStyle();
     ImGui::PushStyleColor(ImGuiCol_Header, st.Colors[ImGuiCol_Button]);
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, st.Colors[ImGuiCol_ButtonHovered]);
@@ -1412,6 +1442,7 @@ static void rows_hd_rumble(float scale) {
         }
     }
 
+    ImGui::Dummy(ImVec2(0, 5 * scale));
     if (ImGui::CollapsingHeader(menu_text(UI_MENU_HD_ADVANCED))) {
         bool rec = hd_rumble_is_recommended(opt_n, master_on);
         if (master_off) opt_disable_next_text(master_note);
@@ -1420,6 +1451,7 @@ static void rows_hd_rumble(float scale) {
             master_on) {
             rh_option_reset();
             cfg_set("TOTK_HD_RUMBLE", "1");
+            input_sync_speaker_routing();
             opt_save_soon();
         }
         if (hd_rumble_has_rows(opt_n, 1, 15, -1, 1)) {
@@ -1449,11 +1481,22 @@ static void rows_hd_rumble(float scale) {
     }
 
     ImGui::PopStyleColor(3);
-    ImGui::Dummy(ImVec2(0, 4 * scale));
-    opt_text(UI_MENU_HD_CREDIT, false);
+    ImGui::Dummy(ImVec2(0, 10 * scale));
 }
 #else
-static void rows_hd_rumble(float) {}
+static void rows_hd_rumble(float) {
+    opt_slider("TOTK_RUMBLE_STRENGTH", UI_MENU_RUMBLE_STRENGTH, 0, 300, UI_MENU_RUMBLE_STRENGTH_DESC, 10, "%.0f %%");
+    opt_slider("TOTK_RUMBLE_CURVE", UI_MENU_RUMBLE_CURVE, 0.2f, 1.5f, UI_MENU_RUMBLE_CURVE_DESC, 0.05f, "%.2f");
+    static const UiTextId haptics_modes[] = {UI_MENU_HAPTICS_EXTENDED, UI_MENU_HAPTICS_VANILLA};
+    opt_choice("TOTK_HAPTICS_MODE", UI_MENU_HAPTICS_MODE, haptics_modes, 2, UI_MENU_HAPTICS_MODE_DESC);
+    if (!input_haptics_extended()) opt_disable_next_text(menu_text(UI_MENU_HAPTICS_VANILLA));
+    static const UiTextId speaker_modes[] = {
+        UI_MENU_SPEAKER_BOTH,
+        UI_MENU_SPEAKER_CONTROLLER,
+        UI_MENU_SPEAKER_GAME,
+    };
+    opt_choice("TOTK_SPEAKER_ROUTING", UI_MENU_SPEAKER_ROUTING, speaker_modes, 3, UI_MENU_SPEAKER_ROUTING_DESC);
+}
 #endif
 
 static void tab_controls(float scale) {
@@ -1487,9 +1530,6 @@ static void tab_controls(float scale) {
             input_motion_calibrate();
     }
     opt_toggle("TOTK_GYRO_AUTO_BIAS", UI_MENU_GYRO_AUTO_BIAS, UI_MENU_GYRO_AUTO_BIAS_DESC);
-    opt_slider("TOTK_RUMBLE_STRENGTH", UI_MENU_RUMBLE_STRENGTH, 0, 300, UI_MENU_RUMBLE_STRENGTH_DESC, 10, "%.0f %%");
-    opt_slider("TOTK_RUMBLE_CURVE", UI_MENU_RUMBLE_CURVE, 0.2f, 1.5f, UI_MENU_RUMBLE_CURVE_DESC, 0.05f, "%.2f");
-    opt_toggle("TOTK_RUMBLE_TRIGGERS", UI_MENU_RUMBLE_TRIGGERS, UI_MENU_RUMBLE_TRIGGERS_DESC);
     rows_hd_rumble(scale);
     static const UiTextId mouse_modes[] = {UI_MENU_MOUSE_STICK, UI_MENU_MOUSE_DIRECT};
     opt_choice("TOTK_MOUSE_MODE", UI_MENU_MOUSE_MODE, mouse_modes, 2, UI_MENU_MOUSE_MODE_DESC);
@@ -1893,6 +1933,7 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
     snprintf(version, sizeof version, menu_text(UI_MENU_VERSION), rt_port_version, game);
     ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - ImGui::CalcTextSize(version).x);
     ImGui::TextDisabled("%s", version);
+    ImGui::Dummy(ImVec2(0, 4 * scale));
 
     int step = g_modal || binds_modal()                                                                  ? 0
              : ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_E, false) ? 1
@@ -1913,7 +1954,7 @@ static void layout_menu(uint32_t w, uint32_t h, float scale) {
                 opt_focus_first();
                 g_focus_page = -1;
             }
-            ImGui::Spacing();
+            ImGui::Dummy(ImVec2(0, 8 * scale));
             // the page's rows are a NavFlattened child of this window itself: ImGui clips the items of a direct child
             // only, so behind a second child level the rows scrolled out above the tabs won D-pad moves from the
             // buttons and the tabs (up from "Continue" went to the tabs, down from the tabs to "Continue")

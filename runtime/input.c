@@ -15,6 +15,7 @@
 
 #include "cfg.h"
 #include "audren.h"
+#include "audio_cat.h"
 #include "host.h"
 #include "input.h"
 #include "input_map.h"
@@ -29,7 +30,17 @@
 #include "totk_trigger.h"
 #endif
 
-enum { STICK_MAX = 32767, STICK_DIR = 16384, TRIGGER_ON = 16384, RESCAN_MS = 1000 };
+enum {
+    STICK_MAX = 32767,
+    STICK_DIR = 16384,
+    TRIGGER_ON = 16384,
+    BOW_ZR_PRESS_ON = 22938,        // ~0.70 analog travel: raised ZR actuation threshold while bow is active
+    BOW_ZR_RELEASE_ON = 18022,      // ~0.55 analog travel: hysteresis release threshold while bow is active
+    ZL_GUARD_PRESS_ON = 14745,      // ~0.45 analog travel: Link enters guard AFTER HEAVY_LOAD resistance is active
+    ZL_GUARD_RELEASE_ON = 4915,     // ~0.15 analog travel: wide Schmitt hysteresis holds in-game guard steady
+    ZL_GUARD_IMPACT_HOLD_ON = 1310, // ~0.04 analog travel: prevents impact/pulse bounce from dropping B_ZL
+    RESCAN_MS = 1000,
+};
 
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static int state;                    // 0 not started, 1 running, -1 disabled or SDL failed
@@ -564,11 +575,22 @@ static int is_steam_virtual_pad(SDL_Gamepad *p) {
     return SDL_GetGamepadVendor(p) == 0x28DE && SDL_GetGamepadProduct(p) == 0x11FF;
 }
 
+static int pad_is_dualsense(SDL_Gamepad *p) {
+    if (!p || is_steam_virtual_pad(p)) return 0;
+    uint16_t vid = SDL_GetGamepadVendor(p), pid = SDL_GetGamepadProduct(p);
+    return vid == 0x054C && (pid == 0x0CE6 || pid == 0x0DF2);
+}
+
+#ifdef _WIN32
+static void ds_parts15_reset(void);
+#endif
+
 static void scan_pads(void) {
     if (pad && SDL_GamepadConnected(pad)) {
         if (!pad_hidden || !unhidden_pad_present()) return;
         rt_log("input: Steam Input's virtual gamepad is up: buttons move to it from \"%s\"", SDL_GetGamepadName(pad));
 #ifdef _WIN32
+        ds_parts15_reset();
         rh_detach(pad);
 #endif
         if (!motion_extra && has_motion(pad)) motion_extra = pad;
@@ -582,6 +604,7 @@ static void scan_pads(void) {
         plat_xchg32(&rumble_ready, 0);
         rumble_cancel();
 #ifdef _WIN32
+        ds_parts15_reset();
         rh_detach(pad);
 #endif
         SDL_CloseGamepad(pad); pad = NULL; sensor_pad = 0; sensor_ok = 0;
@@ -756,6 +779,7 @@ static void start(void) {
         rh_set_switch_gen(1);
         rh_load();
         rh_set_enabled(cfg_bool("TOTK_HD_RUMBLE"));
+        input_sync_speaker_routing();
     }
 #endif
     if (state == 1) test_pad_attach();
@@ -876,14 +900,1046 @@ static void wheel_route(uint64_t *bp, int32_t sl[2], int32_t sr[2]) {
     else pick(&sl[0], &sl[1], 0, v);
 }
 
+static int pad_layout_get(void);
+
+// Under lock: which physical DualSense triggers the active gamepad binding table puts on Switch button `action`
+// (B_ZR / B_ZL): bit 0 = L2 (PAD_ZL), bit 1 = R2 (PAD_ZR), 0 when the action is bound to no trigger.
+static unsigned ds_trig_route(int action) {
+    uint8_t pads[INPUT_PAD_BINDING_MAX];
+    int n = input_map_pads_of(&input_map, action, pad_layout_get(), pads, INPUT_PAD_BINDING_MAX);
+    unsigned mask = 0;
+    for (int i = 0; i < n; i++) {
+        if (pads[i] == PAD_ZL) mask |= 1u;
+        else if (pads[i] == PAD_ZR) mask |= 2u;
+    }
+    return mask;
+}
+
+static uint8_t pad_trig_down[2];   // hysteresis state of physical [0] L2, [1] R2 triggers
+
+#ifdef _WIN32
+enum {
+    DS_PULSE_NONE = 0,
+    DS_PULSE_SHATTER_OFF = 1,   // Bow / shield break shatter kick -> force OFF
+    DS_PULSE_SHIELD_BLOCK = 2,  // ZL shield block / cannon kick -> restore HEAVY_LOAD directly
+    DS_PULSE_BOW_FIRE = 3,      // ZR bow release kick -> force OFF for recovery, then restore TENSION
+    DS_PULSE_FUSE_ATTACH = 4,   // Fuse attach confirm snap -> force OFF (or bow TENSION on arrow fuse)
+    DS_PULSE_SURF_BUMP = 5,     // Shield surf wall/obstacle collision kick -> restore surf or OFF
+};
+enum {
+    VCM_BURST_NONE = 0,
+    VCM_BURST_SHATTER = 1,
+    VCM_BURST_BOW_SHOT = 2,
+    VCM_BURST_SHIELD_IMPACT = 3,
+    VCM_BURST_FUSE_ATTACH = 4,
+    VCM_BURST_SURF_BUMP = 5,
+    VCM_BURST_SURF_LAND = 6,
+};
+#define DS_MANUAL_FLAGS (RH_TRIG_F_MANUAL | RH_TRIG_F_BEAT_TRI)
+#define DS_TRIG_SCALE 0.75f
+#define DS_FLAME_WINDOW_MS 150u
+#define DS_CANNON_LAUNCH_WINDOW_MS 200u
+
+static uint8_t ds_pulse_kind[2];
+static uint32_t ds_pulse_until_ms[2];
+static uint8_t ds_sent_id[2] = {0xFF, 0xFF};
+static int ds_sent_lvl[2] = {-1, -1};
+static uint32_t ds_sent_ms[2];
+static uint32_t ds_parry_pulse_cd_ms;
+static uint32_t ds_bow_fire_cd_ms;
+static uint32_t ds_bow_recover_until_ms;
+static int ds_zl_guard_latched;
+static float ds_zl_guard_lvl;
+static int32_t ds_zl_guard_hp_max = -1;
+static uint32_t ds_zl_impact_hold_until_ms;
+static int ds_bow_active;
+static float ds_bow_lvl;
+static int ds_fuse_aim_active;
+static uint32_t ds_fuse_attach_cd_ms;
+static int ds_was_nonplay;
+static int ds_triggers_engaged;
+static int ds_vanilla_muted;
+static int ds_surf_was_air;
+static int ds_surf_mode_rough;
+static uint32_t ds_surf_mode_ms;
+static uint32_t ds_surf_bump_cd_ms;
+static uint64_t ds_last_cannon_launch_ns;
+static uint64_t ds_last_cannon_fire_ns;
+
+static uint64_t vcm_burst_start_ns;
+static int vcm_burst_kind;
+static int vcm_burst_side = -1;
+static int vcm_burst_arrows = 1;
+static int vcm_burst_heavy;
+static float vcm_burst_intensity = 1.0f;
+
+static uint32_t ds_age_ms(uint64_t now_ns, uint64_t stamp_ns) {
+    if (!stamp_ns || now_ns < stamp_ns) return UINT32_MAX;
+    uint64_t d = (now_ns - stamp_ns) / 1000000ull;
+    return d > UINT32_MAX ? UINT32_MAX : (uint32_t)d;
+}
+
+static int ds_blood_moon_active(void) {
+    uint64_t bm = audio_mixer_blood_moon_ns();
+    if (!bm) return 0;
+    uint64_t now = kern_now_ns();
+    return now >= bm && (now - bm) < 1500000000ull;
+}
+
+static int ds_in_nonplay(const InputGameplayState *gs) {
+    return menu_is_open() || g_block != 0 || quicksave_busy() || freecam_state() == FREECAM_MOVE ||
+           frame_step_world_us() < 0 || menu_cursor_menu() || menu_cursor_map() ||
+           menu_cursor_dialogue() || menu_cursor_nonplay() || movie_playing() ||
+           !input_camera_playable() || input_camera_context() == INPUT_CAM_DISABLED ||
+           ds_blood_moon_active() ||
+           (gs && (gs->flags & INPUT_PLAYER_IN_EVENT) != 0);
+}
+
+static int can_use_bow_draw_state(const InputGameplayState *gs, int ctx) {
+    if (ds_in_nonplay(gs)) return 0;
+    if (ctx == INPUT_CAM_SCOPE || ctx == INPUT_CAM_ABILITY ||
+        ctx == INPUT_CAM_ULTRAHAND_OBJECT || ctx == INPUT_CAM_MENU_WHEEL || menu_cursor_strip())
+        return 0;
+    uint32_t f = gs->flags;
+    if (!(f & INPUT_PLAYER_FOUND)) return 0;
+    if (!(f & INPUT_PLAYER_BOW_EQUIPPED) || gs->bow_hp == 0) return 0;
+    if (f & (INPUT_PLAYER_NON_BOW_ACTION | INPUT_PLAYER_ABILITY | INPUT_PLAYER_FUSE_AIM | INPUT_PLAYER_IN_EVENT))
+        return 0;
+    return 1;
+}
+
+static int can_use_shield_guard_state(const InputGameplayState *gs, int ctx) {
+    if (ds_in_nonplay(gs)) return 0;
+    if (ctx == INPUT_CAM_VEHICLE || ctx == INPUT_CAM_SCOPE || ctx == INPUT_CAM_ABILITY ||
+        ctx == INPUT_CAM_ULTRAHAND_OBJECT || ctx == INPUT_CAM_MENU_WHEEL || menu_cursor_strip())
+        return 0;
+    uint32_t f = gs->flags;
+    if (!(f & INPUT_PLAYER_FOUND)) return 0;
+    if (!(f & INPUT_PLAYER_SHIELD_EQUIPPED) || gs->shield_hp == 0) return 0;
+    if (f & (INPUT_PLAYER_BOW_HAND | INPUT_PLAYER_BOW_DRAWN |
+             INPUT_PLAYER_BOW_USING | INPUT_PLAYER_BOW_CHARGING |
+             INPUT_PLAYER_TWO_HAND_WEAPON | INPUT_PLAYER_AIRBORNE |
+             INPUT_PLAYER_NON_SHIELD_ACTION | INPUT_PLAYER_AIRBORNE_BOW |
+             INPUT_PLAYER_ABILITY | INPUT_PLAYER_FUSE_AIM | INPUT_PLAYER_SHIELD_SURF | INPUT_PLAYER_IN_EVENT))
+        return 0;
+    return 1;
+}
+
+static int ds_vcm_step_locked(uint64_t now_ns) {
+    if (!vcm_burst_kind) return 0;
+    float elapsed_ms = (float)(now_ns - vcm_burst_start_ns) / 1e6f;
+
+    if (vcm_burst_kind == VCM_BURST_BOW_SHOT) {
+        int mult = vcm_burst_arrows >= 3 ? 3 : vcm_burst_arrows == 2 ? 2 : 1;
+        float active_ms = mult == 3 ? 85.0f : mult == 2 ? 68.0f : 55.0f;
+        float total_ms = mult == 3 ? 140.0f : mult == 2 ? 110.0f : 90.0f;
+        if (elapsed_ms >= total_ms) {
+            vcm_burst_kind = VCM_BURST_NONE;
+            rh_vcm_burst_end(1);
+            return 0;
+        }
+        float out[2][4] = {{0.0f, 160.0f, 0.0f, 320.0f}, {0.0f, 160.0f, 0.0f, 320.0f}};
+        if (elapsed_ms < active_ms) {
+            float b_al, b_fl, b_ah, b_fh;
+            if (mult == 1) {
+                if (elapsed_ms < 18.0f) {
+                    b_al = 0.28f; b_fl = 175.0f;
+                    b_ah = 0.72f; b_fh = 340.0f;
+                } else {
+                    float u = (elapsed_ms - 18.0f) / (active_ms - 18.0f);
+                    b_al = 0.22f * (1.0f - u); b_fl = 160.0f - 20.0f * u;
+                    b_ah = 0.36f * (1.0f - u); b_fh = 290.0f;
+                }
+            } else if (mult == 2) {
+                if (elapsed_ms < 21.0f) {
+                    b_al = 0.56f; b_fl = 148.0f;
+                    b_ah = 0.82f; b_fh = 320.0f;
+                } else {
+                    float u = (elapsed_ms - 21.0f) / (active_ms - 21.0f);
+                    b_al = 0.48f * (1.0f - u); b_fl = 136.0f - 22.0f * u;
+                    b_ah = 0.38f * (1.0f - u); b_fh = 265.0f;
+                }
+            } else {
+                if (elapsed_ms < 24.0f) {
+                    b_al = 0.90f; b_fl = 122.0f;
+                    b_ah = 0.92f; b_fh = 300.0f;
+                } else {
+                    float u = (elapsed_ms - 24.0f) / (active_ms - 24.0f);
+                    b_al = 0.84f * (1.0f - 0.85f * u); b_fl = 116.0f - 24.0f * u;
+                    b_ah = 0.34f * (1.0f - u); b_fh = 240.0f;
+                }
+            }
+            float w[2] = {vcm_burst_side == 1 ? 0.72f : 1.00f, vcm_burst_side == 0 ? 0.72f : 1.00f};
+            for (int s = 0; s < 2; s++) {
+                out[s][0] = b_al * w[s]; out[s][1] = b_fl;
+                out[s][2] = b_ah * w[s]; out[s][3] = b_fh;
+            }
+        }
+        return rh_vcm_burst_push(1, out[0], out[1]);
+    }
+
+    if (vcm_burst_kind == VCM_BURST_SHIELD_IMPACT) {
+        if (elapsed_ms >= 55.0f) {
+            vcm_burst_kind = VCM_BURST_NONE;
+            rh_vcm_burst_end(0);
+            return 0;
+        }
+        float b_al, b_fl, b_ah, b_fh;
+        if (elapsed_ms < 18.0f) {
+            b_al = 0.78f; b_fl = 135.0f;
+            b_ah = 0.65f; b_fh = 280.0f;
+        } else {
+            float u = (elapsed_ms - 18.0f) / 37.0f;
+            b_al = 0.60f * (1.0f - u); b_fl = 112.0f;
+            b_ah = 0.25f * (1.0f - u); b_fh = 220.0f;
+        }
+        float w[2] = {vcm_burst_side == 1 ? 0.75f : 1.00f, vcm_burst_side == 0 ? 0.75f : 1.00f};
+        float out[2][4];
+        for (int s = 0; s < 2; s++) {
+            out[s][0] = b_al * w[s]; out[s][1] = b_fl;
+            out[s][2] = b_ah * w[s]; out[s][3] = b_fh;
+        }
+        return rh_vcm_burst_push(0, out[0], out[1]);
+    }
+
+    if (vcm_burst_kind == VCM_BURST_FUSE_ATTACH) {
+        float total_ms = vcm_burst_heavy ? 125.0f : 80.0f;
+        if (elapsed_ms >= total_ms) {
+            vcm_burst_kind = VCM_BURST_NONE;
+            rh_vcm_burst_end(0);
+            return 0;
+        }
+        float b_al, b_fl, b_ah, b_fh;
+        if (vcm_burst_heavy) {
+            if (elapsed_ms < 28.0f) {
+                b_al = 0.92f; b_fl = 92.0f;
+                b_ah = 0.76f; b_fh = 310.0f;
+            } else {
+                float u = (elapsed_ms - 28.0f) / 97.0f;
+                b_al = 0.85f * (1.0f - 0.88f * u); b_fl = 88.0f - 22.0f * u;
+                b_ah = 0.34f * (1.0f - u); b_fh = 265.0f - 50.0f * u;
+            }
+        } else {
+            if (elapsed_ms < 20.0f) {
+                b_al = 0.38f; b_fl = 155.0f;
+                b_ah = 0.70f; b_fh = 345.0f;
+            } else {
+                float u = (elapsed_ms - 20.0f) / 60.0f;
+                b_al = 0.30f * (1.0f - u); b_fl = 145.0f - 20.0f * u;
+                b_ah = 0.36f * (1.0f - u); b_fh = 310.0f - 50.0f * u;
+            }
+        }
+        float w[2] = {vcm_burst_side == 1 ? 0.75f : 1.00f, vcm_burst_side == 0 ? 0.75f : 1.00f};
+        float out[2][4];
+        for (int s = 0; s < 2; s++) {
+            out[s][0] = b_al * w[s]; out[s][1] = b_fl;
+            out[s][2] = b_ah * w[s]; out[s][3] = b_fh;
+        }
+        return rh_vcm_burst_push(0, out[0], out[1]);
+    }
+
+    if (vcm_burst_kind == VCM_BURST_SURF_BUMP) {
+        if (elapsed_ms >= 68.0f) {
+            vcm_burst_kind = VCM_BURST_NONE;
+            rh_vcm_burst_end(0);
+            return 0;
+        }
+        float inten = vcm_burst_intensity < 0.45f ? 0.45f : vcm_burst_intensity > 1.0f ? 1.0f : vcm_burst_intensity;
+        float b_al, b_fl, b_ah, b_fh;
+        if (elapsed_ms < 20.0f) {
+            b_al = 0.94f * inten; b_fl = 98.0f;
+            b_ah = 0.88f * inten; b_fh = 315.0f;
+        } else {
+            float u = (elapsed_ms - 20.0f) / 48.0f;
+            b_al = 0.72f * inten * (1.0f - u); b_fl = 82.0f;
+            b_ah = 0.30f * inten * (1.0f - u); b_fh = 235.0f;
+        }
+        float w[2] = {vcm_burst_side == 1 ? 0.80f : 1.00f, vcm_burst_side == 0 ? 0.80f : 1.00f};
+        float out[2][4];
+        for (int s = 0; s < 2; s++) {
+            out[s][0] = b_al * w[s]; out[s][1] = b_fl;
+            out[s][2] = b_ah * w[s]; out[s][3] = b_fh;
+        }
+        return rh_vcm_burst_push(0, out[0], out[1]);
+    }
+
+    if (vcm_burst_kind == VCM_BURST_SURF_LAND) {
+        if (elapsed_ms >= 46.0f) {
+            vcm_burst_kind = VCM_BURST_NONE;
+            rh_vcm_burst_end(0);
+            return 0;
+        }
+        float u = elapsed_ms / 46.0f;
+        float b_al = 0.68f * (1.0f - u);
+        float b_fl = 105.0f - 20.0f * u;
+        float b_ah = 0.45f * (1.0f - u);
+        float b_fh = 240.0f;
+        float w[2] = {vcm_burst_side == 1 ? 0.82f : 1.00f, vcm_burst_side == 0 ? 0.82f : 1.00f};
+        float out[2][4];
+        for (int s = 0; s < 2; s++) {
+            out[s][0] = b_al * w[s]; out[s][1] = b_fl;
+            out[s][2] = b_ah * w[s]; out[s][3] = b_fh;
+        }
+        return rh_vcm_burst_push(0, out[0], out[1]);
+    }
+
+    if (elapsed_ms >= 115.0f) {
+        vcm_burst_kind = VCM_BURST_NONE;
+        rh_vcm_burst_end(0);
+        return 0;
+    }
+    float b_al, b_fl, b_ah, b_fh;
+    if (elapsed_ms < 32.0f) {
+        b_al = 0.72f; b_fl = 190.0f;
+        b_ah = 1.00f; b_fh = 380.0f;
+    } else {
+        float u = (elapsed_ms - 32.0f) / 83.0f;
+        if (u > 1.0f) u = 1.0f;
+        b_al = 0.96f * (1.0f - 0.65f * u);
+        b_fl = 104.0f - 24.0f * u;
+        b_ah = 0.24f * (1.0f - u);
+        b_fh = 210.0f;
+    }
+    float w[2] = {vcm_burst_side == 1 ? 0.80f : 1.00f, vcm_burst_side == 0 ? 0.80f : 1.00f};
+    float out[2][4];
+    for (int s = 0; s < 2; s++) {
+        out[s][0] = b_al * w[s]; out[s][1] = b_fl;
+        out[s][2] = b_ah * w[s]; out[s][3] = b_fh;
+    }
+    return rh_vcm_burst_push(0, out[0], out[1]);
+}
+
+static void ds_vcm_start_shatter_locked(int emphasis_side, uint64_t now_ns) {
+    vcm_burst_kind = VCM_BURST_SHATTER;
+    vcm_burst_side = emphasis_side;
+    vcm_burst_start_ns = now_ns;
+    if (!ds_vcm_step_locked(now_ns) && pad) {
+        vcm_burst_kind = VCM_BURST_NONE;
+        input_rumble(58000, 65535, 110);
+    }
+}
+
+static void ds_vcm_start_shield_impact_locked(int emphasis_side, uint64_t now_ns) {
+    if (vcm_burst_kind == VCM_BURST_SHATTER || vcm_burst_kind == VCM_BURST_BOW_SHOT) return;
+    vcm_burst_kind = VCM_BURST_SHIELD_IMPACT;
+    vcm_burst_side = emphasis_side;
+    vcm_burst_start_ns = now_ns;
+    if (!ds_vcm_step_locked(now_ns) && pad) {
+        vcm_burst_kind = VCM_BURST_NONE;
+        input_rumble(44000, 32000, 55);
+    }
+}
+
+static void ds_vcm_start_bow_shot_locked(int arrows, int emphasis_side, uint64_t now_ns) {
+    if (vcm_burst_kind == VCM_BURST_SHATTER) return;
+    vcm_burst_kind = VCM_BURST_BOW_SHOT;
+    vcm_burst_arrows = arrows >= 3 ? 3 : arrows == 2 ? 2 : 1;
+    vcm_burst_side = emphasis_side;
+    vcm_burst_start_ns = now_ns;
+    if (!ds_vcm_step_locked(now_ns) && pad) {
+        vcm_burst_kind = VCM_BURST_NONE;
+        uint16_t low = vcm_burst_arrows >= 3 ? 52000 : vcm_burst_arrows == 2 ? 32000 : 16000;
+        uint16_t high = vcm_burst_arrows >= 3 ? 56000 : vcm_burst_arrows == 2 ? 44000 : 36000;
+        uint32_t dur = vcm_burst_arrows >= 3 ? 75u : 50u;
+        input_rumble(low, high, dur);
+    }
+}
+
+static void ds_vcm_start_fuse_attach_locked(int heavy, int emphasis_side, uint64_t now_ns) {
+    if (vcm_burst_kind == VCM_BURST_SHATTER) return;
+    vcm_burst_kind = VCM_BURST_FUSE_ATTACH;
+    vcm_burst_heavy = heavy != 0;
+    vcm_burst_side = emphasis_side;
+    vcm_burst_start_ns = now_ns;
+    if (!ds_vcm_step_locked(now_ns) && pad) {
+        vcm_burst_kind = VCM_BURST_NONE;
+        input_rumble(vcm_burst_heavy ? 54000 : 22000, vcm_burst_heavy ? 38000 : 42000,
+                     vcm_burst_heavy ? 115u : 75u);
+    }
+}
+
+static void ds_vcm_start_surf_bump_locked(float intensity, int emphasis_side, uint64_t now_ns) {
+    if (vcm_burst_kind == VCM_BURST_SHATTER || vcm_burst_kind == VCM_BURST_BOW_SHOT) return;
+    vcm_burst_kind = VCM_BURST_SURF_BUMP;
+    vcm_burst_intensity = intensity;
+    vcm_burst_side = emphasis_side;
+    vcm_burst_start_ns = now_ns;
+    if (!ds_vcm_step_locked(now_ns) && pad) {
+        vcm_burst_kind = VCM_BURST_NONE;
+        uint16_t amp = (uint16_t)(52000.0f * (intensity < 0.45f ? 0.45f : intensity > 1.0f ? 1.0f : intensity));
+        input_rumble(amp, amp, 65u);
+    }
+}
+
+static void ds_vcm_start_surf_land_locked(int emphasis_side, uint64_t now_ns) {
+    if (vcm_burst_kind != VCM_BURST_NONE) return;
+    vcm_burst_kind = VCM_BURST_SURF_LAND;
+    vcm_burst_side = emphasis_side;
+    vcm_burst_start_ns = now_ns;
+    ds_vcm_step_locked(now_ns);
+}
+
+static void ds_send_preset(int s, uint8_t id, float lvl, uint32_t extra_flags, uint32_t now_ms) {
+    int milli = lvl > 0.0f ? (int)(lvl * 1000.0f + 0.5f) : 0;
+    rh_trigger_preset_ex(s, id, lvl, DS_MANUAL_FLAGS | extra_flags);
+    ds_sent_id[s] = id;
+    ds_sent_lvl[s] = milli;
+    ds_sent_ms[s] = now_ms;
+}
+
+static void ds_parts15_reset(void) {
+    pad_trig_down[0] = pad_trig_down[1] = 0;
+    ds_pulse_kind[0] = ds_pulse_kind[1] = DS_PULSE_NONE;
+    ds_pulse_until_ms[0] = ds_pulse_until_ms[1] = 0;
+    ds_sent_id[0] = ds_sent_id[1] = 0xFF;
+    ds_sent_lvl[0] = ds_sent_lvl[1] = -1;
+    ds_sent_ms[0] = ds_sent_ms[1] = 0;
+    ds_bow_active = 0;
+    ds_bow_lvl = 0.0f;
+    ds_bow_fire_cd_ms = 0;
+    ds_bow_recover_until_ms = 0;
+    ds_fuse_aim_active = 0;
+    ds_fuse_attach_cd_ms = 0;
+    ds_zl_guard_latched = 0;
+    ds_zl_guard_lvl = 0.0f;
+    ds_zl_guard_hp_max = -1;
+    ds_zl_impact_hold_until_ms = 0;
+    ds_parry_pulse_cd_ms = 0;
+    ds_was_nonplay = 0;
+    ds_surf_was_air = 0;
+    ds_surf_mode_rough = 0;
+    ds_surf_mode_ms = 0;
+    ds_surf_bump_cd_ms = 0;
+    ds_last_cannon_launch_ns = atomic_load_explicit(&g_rh_cannon_launch_ns, memory_order_acquire);
+    ds_last_cannon_fire_ns = 0;
+    vcm_burst_kind = VCM_BURST_NONE;
+    rh_vcm_burst_end(0);
+    if (ds_triggers_engaged) {
+        ds_triggers_engaged = 0;
+        rh_trigger_preset_ex(0, RENHDRUM_TRIG_OFF, 0.0f, RH_TRIG_F_FORCE_OFF);
+        rh_trigger_preset_ex(1, RENHDRUM_TRIG_OFF, 0.0f, RH_TRIG_F_FORCE_OFF);
+        rh_trigger_mute_tri(0, 0);
+        rh_trigger_mute_tri(1, 0);
+    }
+}
+
+static void ds_parts15_step_locked(uint64_t now_ns, int16_t raw_l2, int16_t raw_r2, int is_ds_active, int triggers_on) {
+    if (!input_haptics_extended()) {
+        (void)input_take_gameplay_events();
+        rh_audio_vcm_clear();
+        if (ds_triggers_engaged || vcm_burst_kind != VCM_BURST_NONE) ds_parts15_reset();
+        if (is_ds_active) {
+            rh_trigger_mute_tri(0, 250u);
+            rh_trigger_mute_tri(1, 250u);
+            ds_vanilla_muted = 1;
+        }
+        return;
+    }
+    if (ds_vanilla_muted) {
+        ds_vanilla_muted = 0;
+        rh_trigger_mute_tri(0, 0);
+        rh_trigger_mute_tri(1, 0);
+    }
+
+    if (vcm_burst_kind) ds_vcm_step_locked(now_ns);
+    InputGameplayState gs;
+    input_gameplay_state(&gs);
+    uint32_t gev = input_take_gameplay_events();
+    int nonplay = ds_in_nonplay(&gs);
+    int entered_nonplay = nonplay && !ds_was_nonplay;
+    ds_was_nonplay = nonplay;
+    if (nonplay) gev = 0;
+
+    if (!is_ds_active || !triggers_on) {
+        ds_surf_was_air = 0;
+        ds_surf_mode_rough = 0;
+        ds_surf_mode_ms = 0;
+        if (ds_triggers_engaged) {
+            ds_triggers_engaged = 0;
+            ds_pulse_kind[0] = ds_pulse_kind[1] = DS_PULSE_NONE;
+            ds_pulse_until_ms[0] = ds_pulse_until_ms[1] = 0;
+            ds_sent_id[0] = ds_sent_id[1] = 0xFF;
+            ds_sent_lvl[0] = ds_sent_lvl[1] = -1;
+            ds_bow_active = 0;
+            ds_bow_recover_until_ms = 0;
+            ds_fuse_aim_active = 0;
+            ds_zl_guard_latched = 0;
+            ds_zl_impact_hold_until_ms = 0;
+            rh_trigger_preset_ex(0, RENHDRUM_TRIG_OFF, 0.0f, RH_TRIG_F_FORCE_OFF);
+            rh_trigger_preset_ex(1, RENHDRUM_TRIG_OFF, 0.0f, RH_TRIG_F_FORCE_OFF);
+            rh_trigger_mute_tri(0, 0);
+            rh_trigger_mute_tri(1, 0);
+        }
+        if (gev & INPUT_EVENT_BOW_BREAK) ds_vcm_start_shatter_locked(1, now_ns);
+        else if (gev & INPUT_EVENT_SHIELD_BREAK) ds_vcm_start_shatter_locked(0, now_ns);
+        else if (gev & INPUT_EVENT_FUSE_ATTACH)
+            ds_vcm_start_fuse_attach_locked(gs.fuse_heavy,
+                                            gs.fuse_target == INPUT_FUSE_TARGET_SHIELD  ? 0
+                                            : gs.fuse_target == INPUT_FUSE_TARGET_ARROW ? 1
+                                                                                        : -1,
+                                            now_ns);
+        else if (gev & INPUT_EVENT_BOW_FIRE)
+            ds_vcm_start_bow_shot_locked(gs.bow_arrows > 0 ? gs.bow_arrows : 1, 1, now_ns);
+        else if (gev & INPUT_EVENT_SURF_COLLISION)
+            ds_vcm_start_surf_bump_locked(gs.surf_collision_intensity >= 0.45f ? gs.surf_collision_intensity : 0.70f,
+                                          0, now_ns);
+        else if (gev & INPUT_EVENT_SHIELD_IMPACT)
+            ds_vcm_start_shield_impact_locked(0, now_ns);
+        return;
+    }
+
+    ds_triggers_engaged = 1;
+    uint32_t now_ms = (uint32_t)(now_ns / 1000000ull);
+    float raw_unit[2] = {
+        (raw_l2 < 0 ? 0 : raw_l2 > 32767 ? 32767 : raw_l2) / 32767.0f,
+        (raw_r2 < 0 ? 0 : raw_r2 > 32767 ? 32767 : raw_r2) / 32767.0f,
+    };
+    unsigned zr_route = ds_trig_route(B_ZR), zl_route = ds_trig_route(B_ZL) & ~ds_trig_route(B_ZR);
+    static unsigned logged_routes = ~0u;
+    if ((zr_route | (zl_route << 4)) != logged_routes) {
+        logged_routes = zr_route | (zl_route << 4);
+        rt_log("input: DualSense adaptive triggers follow bindings: ZR -> %s, ZL -> %s",
+               zr_route == 3u ? "L2+R2" : zr_route == 2u ? "R2" : zr_route == 1u ? "L2" : "none",
+               zl_route == 3u ? "L2+R2" : zl_route == 2u ? "R2" : zl_route == 1u ? "L2" : "none");
+    }
+
+    float zr_travel = 0.0f, zl_travel = 0.0f;
+    for (int s = 0; s < 2; s++) {
+        if ((zr_route >> s & 1u) && raw_unit[s] > zr_travel) zr_travel = raw_unit[s];
+        if ((zl_route >> s & 1u) && raw_unit[s] > zl_travel) zl_travel = raw_unit[s];
+    }
+
+    if (nonplay) {
+        rh_audio_vcm_clear();
+        ds_bow_active = 0;
+        ds_bow_lvl = 0.0f;
+        ds_bow_recover_until_ms = 0;
+        ds_fuse_aim_active = 0;
+        ds_zl_guard_latched = 0;
+        ds_zl_guard_lvl = 0.0f;
+        ds_zl_guard_hp_max = -1;
+        ds_zl_impact_hold_until_ms = 0;
+        ds_surf_was_air = 0;
+        ds_surf_mode_rough = 0;
+        ds_surf_mode_ms = 0;
+        if (vcm_burst_kind != VCM_BURST_NONE) {
+            vcm_burst_kind = VCM_BURST_NONE;
+            rh_vcm_burst_end(0);
+        }
+        ds_pulse_until_ms[0] = ds_pulse_until_ms[1] = 0;
+        ds_pulse_kind[0] = ds_pulse_kind[1] = DS_PULSE_NONE;
+        if (entered_nonplay) {
+            for (int s = 0; s < 2; s++) {
+                ds_send_preset(s, RENHDRUM_TRIG_OFF, 0.0f, RH_TRIG_F_FORCE_OFF, now_ms);
+                rh_trigger_mute_tri(s, 200u);
+            }
+        } else {
+            for (int s = 0; s < 2; s++) {
+                if (ds_sent_id[s] != RENHDRUM_TRIG_OFF)
+                    ds_send_preset(s, RENHDRUM_TRIG_OFF, 0.0f, RH_TRIG_F_FORCE_OFF, now_ms);
+                rh_trigger_mute_tri(s, 200u);
+            }
+        }
+        return;
+    }
+
+    uint8_t want_id[2] = {RENHDRUM_TRIG_OFF, RENHDRUM_TRIG_OFF};
+    float want_lvl[2] = {0.0f, 0.0f};
+    uint32_t restore_force[2] = {0, 0};
+    float scale = DS_TRIG_SCALE;
+    float full_lvl = 1.00f * scale;
+    uint32_t pstate = gs.flags;
+    int ctx = input_camera_context();
+    uint64_t buttons = input_buttons_last();
+    uint8_t zr_id = RENHDRUM_TRIG_OFF, zl_id = RENHDRUM_TRIG_OFF;
+    float zr_lvl = 0.0f, zl_lvl = 0.0f;
+    int zl_kick_expired = 0;
+
+    for (int s = 0; s < 2; s++) {
+        if (ds_pulse_until_ms[s] && (int32_t)(ds_pulse_until_ms[s] - now_ms) <= 0) {
+            uint8_t kind = ds_pulse_kind[s];
+            ds_pulse_until_ms[s] = 0;
+            ds_pulse_kind[s] = DS_PULSE_NONE;
+            ds_sent_id[s] = 0xFF;
+            if (kind == DS_PULSE_SHATTER_OFF || kind == DS_PULSE_BOW_FIRE || kind == DS_PULSE_FUSE_ATTACH) {
+                ds_send_preset(s, RENHDRUM_TRIG_OFF, 0.0f, RH_TRIG_F_FORCE_OFF, now_ms);
+            } else if (kind == DS_PULSE_SHIELD_BLOCK) {
+                restore_force[s] = RH_TRIG_F_FORCE_OFF;
+                zl_kick_expired = 1;
+            } else if (kind == DS_PULSE_SURF_BUMP) {
+                restore_force[s] = RH_TRIG_F_FORCE_OFF;
+            }
+        }
+    }
+
+    if ((pstate & INPUT_PLAYER_SHIELD_PARRY) && rh_game_rumble_amp() >= 0.45f &&
+        (int32_t)(now_ms - ds_parry_pulse_cd_ms) >= 0) {
+        gev |= INPUT_EVENT_SHIELD_IMPACT;
+    }
+
+    if (ds_zl_impact_hold_until_ms && (int32_t)(ds_zl_impact_hold_until_ms - now_ms) <= 0)
+        ds_zl_impact_hold_until_ms = 0;
+    int can_use_shield_guard = zl_route != 0 && !(gev & INPUT_EVENT_SHIELD_BREAK) &&
+                               !(pstate & INPUT_PLAYER_SHIELD_SURF) &&
+                               can_use_shield_guard_state(&gs, ctx);
+
+    uint64_t flame_ns = atomic_load_explicit(&g_rh_flame_ns, memory_order_acquire);
+    uint64_t charge_ns = atomic_load_explicit(&g_rh_cannon_charge_ns, memory_order_acquire);
+    uint64_t launch_ns = atomic_load_explicit(&g_rh_cannon_launch_ns, memory_order_acquire);
+    uint32_t flame_age = ds_age_ms(now_ns, flame_ns);
+    int cannon_fire_now = 0;
+    if (can_use_shield_guard && launch_ns && launch_ns != ds_last_cannon_launch_ns) {
+        ds_last_cannon_launch_ns = launch_ns;
+        if (flame_age >= DS_FLAME_WINDOW_MS &&
+            ds_age_ms(now_ns, launch_ns) < DS_CANNON_LAUNCH_WINDOW_MS &&
+            totk_cannon_fire_ok(launch_ns, ds_last_cannon_fire_ns)) {
+            cannon_fire_now = 1;
+            ds_last_cannon_fire_ns = launch_ns;
+        }
+    }
+    uint32_t charge_age = (charge_ns > ds_last_cannon_fire_ns) ? ds_age_ms(now_ns, charge_ns) : UINT32_MAX;
+    int shield_mode = totk_shield_mode(can_use_shield_guard, flame_age, charge_age);
+
+    if (gev & INPUT_EVENT_BOW_BREAK) {
+        static int logged_bow_brk;
+        if (logged_bow_brk < 20) {
+            logged_bow_brk++;
+            rt_log("input: DualSense bow shatter kick + VCM burst");
+        }
+        ds_vcm_start_shatter_locked(1, now_ns);
+        ds_bow_active = 0;
+        ds_bow_recover_until_ms = now_ms + 460u;
+        for (int s = 0; s < 2; s++) {
+            if (!(zr_route >> s & 1u)) continue;
+            rh_trigger_mute_tri(s, 300u);
+            ds_send_preset(s, RENHDRUM_TRIG_IMPACT_PULSE, full_lvl, RH_TRIG_F_FRESH, now_ms);
+            ds_pulse_until_ms[s] = now_ms + 100u;
+            ds_pulse_kind[s] = DS_PULSE_SHATTER_OFF;
+        }
+    }
+
+    if (gev & INPUT_EVENT_SHIELD_BREAK) {
+        static int logged_shd_brk;
+        if (logged_shd_brk < 20) {
+            logged_shd_brk++;
+            rt_log("input: DualSense shield shatter kick + VCM burst");
+        }
+        ds_vcm_start_shatter_locked(0, now_ns);
+        ds_zl_guard_latched = 0;
+        ds_zl_impact_hold_until_ms = 0;
+        for (int s = 0; s < 2; s++) {
+            if (!(zl_route >> s & 1u)) continue;
+            rh_trigger_mute_tri(s, 300u);
+            ds_send_preset(s, RENHDRUM_TRIG_IMPACT_PULSE, full_lvl, RH_TRIG_F_FRESH, now_ms);
+            ds_pulse_until_ms[s] = now_ms + 100u;
+            ds_pulse_kind[s] = DS_PULSE_SHATTER_OFF;
+        }
+    } else if ((gev & INPUT_EVENT_SURF_COLLISION) && (int32_t)(now_ms - ds_surf_bump_cd_ms) >= 0) {
+        static int logged_surf_bump;
+        ds_surf_bump_cd_ms = now_ms + 280u;
+        float inten = gs.surf_collision_intensity >= 0.45f ? gs.surf_collision_intensity : 0.70f;
+        float bump_lvl = fminf(1.0f, (0.55f + 0.45f * inten) * scale);
+        for (int s = 0; s < 2; s++) {
+            if (!(zl_route >> s & 1u) || ds_pulse_kind[s] == DS_PULSE_SHATTER_OFF) continue;
+            rh_trigger_mute_tri(s, 300u);
+            ds_send_preset(s, RENHDRUM_TRIG_IMPACT_PULSE, bump_lvl, RH_TRIG_F_FRESH, now_ms);
+            ds_sent_id[s] = 0xFF;
+            ds_pulse_until_ms[s] = now_ms + 95u;
+            ds_pulse_kind[s] = DS_PULSE_SURF_BUMP;
+        }
+        ds_vcm_start_surf_bump_locked(inten, zl_route == 2u ? 1 : 0, now_ns);
+        if (logged_surf_bump < 20) {
+            logged_surf_bump++;
+            rt_log("input: DualSense surf collision bump IMPACT_PULSE (level %.2f, inten %.2f, 95ms) + VCM thump",
+                   bump_lvl, inten);
+        }
+    } else if ((gev & INPUT_EVENT_SHIELD_IMPACT) && (int32_t)(now_ms - ds_parry_pulse_cd_ms) >= 0) {
+        static int logged_shd_imp;
+        ds_parry_pulse_cd_ms = now_ms + 320u;
+        ds_zl_impact_hold_until_ms = now_ms + 260u;
+        ds_vcm_start_shield_impact_locked(zl_route == 2u ? 1 : 0, now_ns);
+        int blocking_now = can_use_shield_guard &&
+                           ((pstate & (INPUT_PLAYER_SHIELD_GUARD | INPUT_PLAYER_SHIELD_IMPACT |
+                                       INPUT_PLAYER_SHIELD_PARRY | INPUT_PLAYER_SHIELD_DRAWN)) != 0 ||
+                            (buttons & (1ull << B_ZL)) != 0);
+        if (blocking_now) {
+            float block_lvl = fminf(1.0f, 0.55f * scale);
+            for (int s = 0; s < 2; s++) {
+                if (!(zl_route >> s & 1u) || ds_pulse_kind[s] == DS_PULSE_SHATTER_OFF) continue;
+                rh_trigger_mute_tri(s, 300u);
+                ds_send_preset(s, RENHDRUM_TRIG_IMPACT_PULSE, block_lvl, RH_TRIG_F_FRESH, now_ms);
+                ds_sent_id[s] = 0xFF;
+                ds_pulse_until_ms[s] = now_ms + 100u;
+                ds_pulse_kind[s] = DS_PULSE_SHIELD_BLOCK;
+            }
+            if (logged_shd_imp < 20) {
+                logged_shd_imp++;
+                rt_log("input: DualSense ZL shield block IMPACT_PULSE kick (level %.2f, 100ms, zl=%.2f, B_ZL=%d) + VCM thud",
+                       block_lvl, zl_travel, (buttons & (1ull << B_ZL)) != 0);
+            }
+        } else {
+            for (int s = 0; s < 2; s++) {
+                if (zl_route >> s & 1u) rh_trigger_mute_tri(s, 300u);
+            }
+            if (logged_shd_imp < 20) {
+                logged_shd_imp++;
+                rt_log("input: DualSense shield impact VCM thud (zl=%.2f, B_ZL=%d)",
+                       zl_travel, (buttons & (1ull << B_ZL)) != 0);
+            }
+        }
+    } else if (cannon_fire_now) {
+        float c_lvl = fminf(1.0f, 1.00f * scale);
+        for (int s = 0; s < 2; s++) {
+            if (!(zl_route >> s & 1u) || ds_pulse_kind[s] == DS_PULSE_SHATTER_OFF) continue;
+            rh_trigger_mute_tri(s, 300u);
+            ds_send_preset(s, RENHDRUM_TRIG_IMPACT_PULSE, c_lvl, RH_TRIG_F_FRESH, now_ms);
+            ds_sent_id[s] = 0xFF;
+            ds_pulse_until_ms[s] = now_ms + 100u;
+            ds_pulse_kind[s] = DS_PULSE_SHIELD_BLOCK;
+        }
+    }
+
+    int bow_charging = (pstate & INPUT_PLAYER_BOW_CHARGING) != 0;
+    int can_use_bow = zr_route != 0 && !(gev & INPUT_EVENT_BOW_BREAK) && can_use_bow_draw_state(&gs, ctx);
+
+    int in_bow_recovery = 0;
+    if (ds_bow_recover_until_ms) {
+        int32_t rem = (int32_t)(ds_bow_recover_until_ms - now_ms);
+        if (rem <= 0 || !can_use_bow || (bow_charging && rem <= 340)) {
+            ds_bow_recover_until_ms = 0;
+        } else {
+            in_bow_recovery = 1;
+        }
+    }
+
+    if (can_use_bow || in_bow_recovery) {
+        for (int s = 0; s < 2; s++) {
+            if (zr_route >> s & 1u) rh_trigger_mute_tri(s, 250u);
+        }
+    }
+
+    int bow_fired_ev = (gev & INPUT_EVENT_BOW_FIRE) != 0;
+    if (bow_fired_ev) {
+        ds_bow_active = 0;
+        ds_bow_recover_until_ms = now_ms + 460u;
+        in_bow_recovery = 1;
+        if (!(gev & INPUT_EVENT_BOW_BREAK) && (int32_t)(now_ms - ds_bow_fire_cd_ms) >= 0) {
+            int arrows = gs.bow_arrows > 0 ? gs.bow_arrows : 1;
+            float mult = arrows >= 3 ? 0.95f : arrows == 2 ? 0.75f : 0.55f;
+            float kick_lvl = fminf(1.0f, mult * scale);
+            for (int s = 0; s < 2; s++) {
+                if (!(zr_route >> s & 1u) || ds_pulse_kind[s] == DS_PULSE_SHATTER_OFF) continue;
+                rh_trigger_mute_tri(s, 300u);
+                ds_send_preset(s, RENHDRUM_TRIG_IMPACT_PULSE, kick_lvl, RH_TRIG_F_FORCE_OFF | RH_TRIG_F_FRESH, now_ms);
+                ds_sent_id[s] = RENHDRUM_TRIG_OFF;
+                ds_sent_lvl[s] = 0;
+                ds_pulse_until_ms[s] = now_ms + 85u;
+                ds_pulse_kind[s] = DS_PULSE_BOW_FIRE;
+            }
+            int side = zr_route == 1u ? 0 : zr_route == 2u ? 1 : -1;
+            static int logged_bow_shot;
+            if (logged_bow_shot < 20) {
+                logged_bow_shot++;
+                rt_log("input: DualSense ZR bow fire IMPACT_PULSE kick (level %.2f, 85ms, %dx, zr=%.2f) + VCM shot pulse",
+                       kick_lvl, arrows, zr_travel);
+            }
+            ds_vcm_start_bow_shot_locked(arrows, side, now_ns);
+            ds_bow_fire_cd_ms = now_ms + 180u;
+        } else {
+            for (int s = 0; s < 2; s++) {
+                if (!(zr_route >> s & 1u) || !ds_pulse_until_ms[s] ||
+                    ds_pulse_kind[s] == DS_PULSE_SHATTER_OFF || ds_pulse_kind[s] == DS_PULSE_BOW_FIRE)
+                    continue;
+                ds_pulse_until_ms[s] = 0;
+                ds_pulse_kind[s] = DS_PULSE_NONE;
+                ds_sent_id[s] = 0xFF;
+            }
+        }
+    }
+
+    static int logged_zr_bow;
+    if (can_use_bow && !in_bow_recovery && !bow_fired_ev) {
+        if (!ds_bow_active) {
+            ds_bow_lvl = fminf(0.64f, 0.62f * scale);
+            for (int s = 0; s < 2; s++) {
+                if (!(zr_route >> s & 1u) || !ds_pulse_until_ms[s] || ds_pulse_kind[s] == DS_PULSE_SHATTER_OFF)
+                    continue;
+                ds_send_preset(s, RENHDRUM_TRIG_OFF, 0.0f, RH_TRIG_F_FORCE_OFF, now_ms);
+                ds_pulse_until_ms[s] = 0;
+                ds_pulse_kind[s] = DS_PULSE_NONE;
+                ds_sent_id[s] = 0xFF;
+            }
+            if (logged_zr_bow < 16) {
+                logged_zr_bow++;
+                rt_log("input: DualSense ZR bow TENSION pre-engaged (level %.2f, arrows=%dx, hp=%d)",
+                       ds_bow_lvl, gs.bow_arrows > 0 ? gs.bow_arrows : 1, gs.bow_hp);
+            }
+        }
+        ds_bow_active = 1;
+        zr_id = RENHDRUM_TRIG_TENSION;
+        zr_lvl = ds_bow_lvl;
+    } else {
+        if (ds_bow_active) {
+            if (logged_zr_bow < 16) {
+                logged_zr_bow++;
+                rt_log("input: DualSense ZR bow TENSION cleared (can_bow=%d, rec=%d, flags=0x%x, ctx=%d, hp=%d)",
+                       can_use_bow, in_bow_recovery, pstate, ctx, gs.bow_hp);
+            }
+            ds_bow_active = 0;
+        }
+        if (ctx == INPUT_CAM_ULTRAHAND_OBJECT) {
+            zr_id = RENHDRUM_TRIG_TWO_STAGE;
+            zr_lvl = 0.75f * full_lvl;
+        }
+    }
+
+    if (can_use_shield_guard) {
+        for (int s = 0; s < 2; s++) {
+            if (zl_route >> s & 1u) rh_trigger_mute_tri(s, 250u);
+        }
+    }
+
+    static int logged_zl_guard;
+    int surf_active = (pstate & INPUT_PLAYER_SHIELD_SURF) != 0;
+    if (!surf_active) {
+        ds_surf_was_air = 0;
+        ds_surf_mode_rough = 0;
+        ds_surf_mode_ms = 0;
+    }
+    if (surf_active) {
+        int surf_air = (pstate & (INPUT_PLAYER_SURF_AIRBORNE | INPUT_PLAYER_AIRBORNE)) != 0;
+        ds_zl_guard_latched = 0;
+        ds_zl_impact_hold_until_ms = 0;
+        for (int s = 0; s < 2; s++) {
+            if (zl_route >> s & 1u) rh_trigger_mute_tri(s, 250u);
+        }
+        if (surf_air) {
+            ds_surf_was_air = 1;
+            ds_surf_mode_rough = 0;
+            ds_surf_mode_ms = 0;
+            zl_id = RENHDRUM_TRIG_OFF;
+            zl_lvl = 0.0f;
+            for (int s = 0; s < 2; s++) {
+                if (!(zl_route >> s & 1u)) continue;
+                int s_in_pulse = ds_pulse_until_ms[s] && (int32_t)(ds_pulse_until_ms[s] - now_ms) > 0;
+                if (!s_in_pulse && ds_sent_id[s] != RENHDRUM_TRIG_OFF)
+                    ds_send_preset(s, RENHDRUM_TRIG_OFF, 0.0f, RH_TRIG_F_FORCE_OFF, now_ms);
+            }
+        } else {
+            if (ds_surf_was_air) {
+                ds_surf_was_air = 0;
+                if (!(gev & INPUT_EVENT_SURF_COLLISION))
+                    ds_vcm_start_surf_land_locked(zl_route == 2u ? 1 : 0, now_ns);
+            }
+            float spd = gs.surf_speed;
+            float spd01 = fminf(1.0f, fmaxf(0.0f, (spd - 0.45f) / 11.0f));
+            float game_amp = rh_game_rumble_amp();
+            int surf_mat = AUDIO_MAT_DEFAULT, surf_edge = 0;
+            float surf_snd_lvl = 0.0f;
+            int surf_snd = audio_mixer_surf_telemetry(now_ns, &surf_mat, &surf_edge, &surf_snd_lvl);
+            if (!surf_snd && spd < 0.45f && game_amp < 0.02f) {
+                zl_id = RENHDRUM_TRIG_OFF;
+                zl_lvl = 0.0f;
+            } else {
+                int wear_recent = gs.surf_wear_ms && (uint32_t)(now_ms - gs.surf_wear_ms) < 2200u;
+                float mat_rough = surf_mat == AUDIO_MAT_HARD ? 0.55f : surf_mat == AUDIO_MAT_MED ? 0.22f :
+                                  surf_mat == AUDIO_MAT_WATER ? 0.15f : 0.0f;
+                float rough01 = fminf(1.0f, game_amp * 1.2f + (wear_recent ? 0.40f : 0.0f) +
+                                      mat_rough + (surf_edge ? 0.35f : 0.0f));
+                float slide_drive = fmaxf(spd01, surf_snd ? fminf(1.0f, surf_snd_lvl * 1.6f) : 0.0f);
+                int want_rough = ds_surf_mode_rough ? (rough01 >= 0.18f) : (rough01 >= 0.30f);
+                if (want_rough != ds_surf_mode_rough &&
+                    (!ds_surf_mode_ms || (uint32_t)(now_ms - ds_surf_mode_ms) >= 220u)) {
+                    ds_surf_mode_rough = want_rough;
+                    ds_surf_mode_ms = now_ms;
+                }
+                zl_id = ds_surf_mode_rough ? RENHDRUM_TRIG_ENGINE_ROUGH : RENHDRUM_TRIG_THROTTLE;
+                float raw_lvl = ds_surf_mode_rough ? (0.16f + 0.20f * slide_drive + 0.14f * rough01)
+                                                   : (0.14f + 0.22f * slide_drive);
+                float scaled_lvl = fminf(0.45f, fmaxf(0.12f, raw_lvl * scale));
+                zl_lvl = floorf(scaled_lvl * 20.0f + 0.5f) * 0.05f;
+            }
+        }
+    } else if (can_use_shield_guard && shield_mode == SHIELD_FLAME) {
+        ds_zl_guard_latched = 0;
+        zl_id = RENHDRUM_TRIG_ENGINE_ROUGH;
+        zl_lvl = 0.40f;
+    } else if (can_use_shield_guard) {
+        int32_t cur_max = gs.shield_hp_max;
+        if (!ds_zl_guard_latched || cur_max != ds_zl_guard_hp_max) {
+            float wf = cur_max > 0
+                           ? 0.22f + 0.20f * fminf(1.0f, fmaxf(0.0f, ((float)cur_max - 8.0f) / 28.0f))
+                           : 0.30f;
+            ds_zl_guard_lvl = fminf(1.0f, wf * scale);
+            ds_zl_guard_hp_max = cur_max;
+        }
+        if (!ds_zl_guard_latched && logged_zl_guard < 16) {
+            logged_zl_guard++;
+            rt_log("input: DualSense ZL shield guard HEAVY_LOAD pre-engaged (level %.2f, hp_max=%d)",
+                   ds_zl_guard_lvl, cur_max);
+        }
+        if (zl_kick_expired && logged_zl_guard < 20) {
+            logged_zl_guard++;
+            rt_log("input: DualSense ZL shield block kick finished -> restored HEAVY_LOAD (level %.2f)",
+                   ds_zl_guard_lvl);
+        }
+        ds_zl_guard_latched = 1;
+        zl_id = RENHDRUM_TRIG_HEAVY_LOAD;
+        zl_lvl = ds_zl_guard_lvl;
+    } else {
+        if (zl_kick_expired && logged_zl_guard < 20) {
+            logged_zl_guard++;
+            rt_log("input: DualSense ZL shield block kick finished -> OFF (can_guard=0)");
+        }
+        if (ds_zl_guard_latched) {
+            if (logged_zl_guard < 16) {
+                logged_zl_guard++;
+                rt_log("input: DualSense ZL shield guard HEAVY_LOAD cleared (flags=0x%x, ctx=%d, hp=%d)",
+                       pstate, ctx, gs.shield_hp);
+            }
+            ds_zl_guard_latched = 0;
+        }
+    }
+
+    for (int s = 0; s < 2; s++) {
+        if (zr_route >> s & 1u) {
+            want_id[s] = zr_id;
+            want_lvl[s] = zr_lvl;
+        } else if (zl_route >> s & 1u) {
+            want_id[s] = zl_id;
+            want_lvl[s] = zl_lvl;
+        }
+    }
+
+    unsigned fuse_aim_route = zl_route ? zl_route : zr_route;
+    if ((gev & INPUT_EVENT_FUSE_ATTACH) && (int32_t)(now_ms - ds_fuse_attach_cd_ms) >= 0) {
+        ds_fuse_attach_cd_ms = now_ms + 250u;
+        ds_fuse_aim_active = 0;
+        float snap_lvl = fminf(1.0f, (gs.fuse_heavy ? 1.00f : 0.85f) * scale);
+        unsigned snap_route = (zl_route | zr_route);
+        int side = -1;
+        if (gs.fuse_target == INPUT_FUSE_TARGET_ARROW) {
+            snap_route = zr_route ? zr_route : zl_route;
+            side = (zr_route == 1u ? 0 : zr_route == 2u ? 1 : -1);
+        } else if (gs.fuse_target == INPUT_FUSE_TARGET_SHIELD) {
+            snap_route = zl_route ? zl_route : zr_route;
+            side = (zl_route == 2u ? 1 : 0);
+        }
+        for (int s = 0; s < 2; s++) {
+            if (!(snap_route >> s & 1u) || ds_pulse_kind[s] == DS_PULSE_SHATTER_OFF) continue;
+            rh_trigger_mute_tri(s, 300u);
+            ds_send_preset(s, RENHDRUM_TRIG_IMPACT_PULSE, snap_lvl, RH_TRIG_F_FORCE_OFF | RH_TRIG_F_FRESH, now_ms);
+            ds_sent_id[s] = RENHDRUM_TRIG_OFF;
+            ds_sent_lvl[s] = 0;
+            ds_pulse_until_ms[s] = now_ms + 100u;
+            ds_pulse_kind[s] = DS_PULSE_FUSE_ATTACH;
+        }
+        ds_vcm_start_fuse_attach_locked(gs.fuse_heavy, side, now_ns);
+        static int logged_fuse_attach_snap;
+        if (logged_fuse_attach_snap < 24) {
+            logged_fuse_attach_snap++;
+            rt_log("input: DualSense Fuse attach IMPACT_PULSE (target=%d, heavy=%d, level %.2f, 100ms) + VCM Zonai thump",
+                   gs.fuse_target, gs.fuse_heavy, snap_lvl);
+        }
+    }
+
+    int fuse_aim = (pstate & INPUT_PLAYER_FUSE_AIM) != 0 && !(gev & INPUT_EVENT_FUSE_ATTACH);
+    if (fuse_aim && fuse_aim_route != 0) {
+        float fuse_lvl = fminf(1.0f, 0.55f * scale);
+        for (int s = 0; s < 2; s++) {
+            if (!(fuse_aim_route >> s & 1u)) continue;
+            want_id[s] = RENHDRUM_TRIG_TWO_STAGE;
+            want_lvl[s] = fuse_lvl;
+            rh_trigger_mute_tri(s, 250u);
+        }
+        if (!ds_fuse_aim_active) {
+            ds_fuse_aim_active = 1;
+            static int logged_fuse_aim;
+            if (logged_fuse_aim < 20) {
+                logged_fuse_aim++;
+                rt_log("input: DualSense Fuse targeting TWO_STAGE engaged (level %.2f)", fuse_lvl);
+            }
+        }
+    } else if (ds_fuse_aim_active) {
+        ds_fuse_aim_active = 0;
+        if (!(gev & INPUT_EVENT_FUSE_ATTACH)) {
+            for (int s = 0; s < 2; s++) {
+                if (!(fuse_aim_route >> s & 1u) || ds_pulse_until_ms[s]) continue;
+                ds_send_preset(s, RENHDRUM_TRIG_OFF, 0.0f, RH_TRIG_F_FORCE_OFF, now_ms);
+            }
+            static int logged_fuse_cancel;
+            if (logged_fuse_cancel < 20) {
+                logged_fuse_cancel++;
+                rt_log("input: DualSense Fuse canceled -> OFF");
+            }
+        }
+    }
+
+    for (int s = 0; s < 2; s++) {
+        int s_in_pulse = ds_pulse_until_ms[s] && (int32_t)(ds_pulse_until_ms[s] - now_ms) > 0;
+        if (s_in_pulse) continue;
+        int milli = want_lvl[s] > 0.0f ? (int)(want_lvl[s] * 1000.0f + 0.5f) : 0;
+        uint32_t elapsed = now_ms - ds_sent_ms[s];
+        if (want_id[s] == RENHDRUM_TRIG_OFF) {
+            if (ds_sent_id[s] != RENHDRUM_TRIG_OFF) {
+                ds_send_preset(s, RENHDRUM_TRIG_OFF, 0.0f, RH_TRIG_F_FORCE_OFF, now_ms);
+            }
+        } else if (want_id[s] != ds_sent_id[s] || milli != ds_sent_lvl[s] || elapsed >= 200u || restore_force[s]) {
+            ds_send_preset(s, want_id[s], want_lvl[s], restore_force[s], now_ms);
+        }
+    }
+}
+
+static int ds_bow_zr_threshold_active(void) {
+    if (!input_haptics_extended() || !pad_is_dualsense(pad) || !rh_is_active(pad) || !rh_hd_triggers_on()) return 0;
+    InputGameplayState gs;
+    input_gameplay_state(&gs);
+    return can_use_bow_draw_state(&gs, input_camera_context());
+}
+
+static int ds_zl_shield_threshold_active(void) {
+    if (!input_haptics_extended() || !pad_is_dualsense(pad) || !rh_is_active(pad) || !rh_hd_triggers_on()) return 0;
+    InputGameplayState gs;
+    input_gameplay_state(&gs);
+    return can_use_shield_guard_state(&gs, input_camera_context());
+}
+#endif
+
 // Under lock, state 1: the open gamepad's inputs by position (pd[PAD_*] != 0 held); 0 without a connected gamepad.
 static int pad_physical(uint8_t pd[PAD_COUNT]) {
     if ((!pad || !SDL_GamepadConnected(pad) || pad_hidden) && plat_now_ns() / 1000000u >= next_scan) { next_scan = plat_now_ns() / 1000000u + RESCAN_MS; scan_pads(); }
     SDL_UpdateGamepads();
-    if (!pad || !SDL_GamepadConnected(pad)) return 0;
+    if (!pad || !SDL_GamepadConnected(pad)) {
+        pad_trig_down[0] = pad_trig_down[1] = 0;
+        return 0;
+    }
     for (int p = PAD_SOUTH; p < PAD_ZL; p++) pd[p] = SDL_GetGamepadButton(pad, pad_sdl[p]);
-    pd[PAD_ZL] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > TRIGGER_ON;
-    pd[PAD_ZR] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > TRIGGER_ON;
+    int raw_trig[2] = {SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER),
+                       SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)};
+#ifdef _WIN32
+    unsigned zr_route = ds_bow_zr_threshold_active() ? ds_trig_route(B_ZR) : 0u;
+    unsigned zl_route = ds_zl_shield_threshold_active() ? (ds_trig_route(B_ZL) & ~ds_trig_route(B_ZR)) : 0u;
+    uint32_t now_ms_pad = zl_route ? (uint32_t)(plat_now_ns() / 1000000ull) : 0u;
+    int zl_imp_hold = zl_route && ds_zl_impact_hold_until_ms &&
+                      (int32_t)(ds_zl_impact_hold_until_ms - now_ms_pad) > 0;
+    for (int s = 0; s < 2; s++) {
+        if (zr_route >> s & 1u) {
+            if (pad_trig_down[s]) pad_trig_down[s] = raw_trig[s] >= BOW_ZR_RELEASE_ON;
+            else pad_trig_down[s] = raw_trig[s] >= BOW_ZR_PRESS_ON;
+        } else if (zl_route >> s & 1u) {
+            if (pad_trig_down[s])
+                pad_trig_down[s] = raw_trig[s] >= (zl_imp_hold ? ZL_GUARD_IMPACT_HOLD_ON : ZL_GUARD_RELEASE_ON);
+            else
+                pad_trig_down[s] = raw_trig[s] >= ZL_GUARD_PRESS_ON;
+        } else {
+            pad_trig_down[s] = raw_trig[s] > TRIGGER_ON;
+        }
+    }
+#else
+    for (int s = 0; s < 2; s++) pad_trig_down[s] = raw_trig[s] > TRIGGER_ON;
+#endif
+    pd[PAD_ZL] = pad_trig_down[0];
+    pd[PAD_ZR] = pad_trig_down[1];
     for (int p = PAD_ZR + 1; p < PAD_COUNT; p++) pd[p] = SDL_GetGamepadButton(pad, pad_sdl[p]);   // false without paddles or touchpad
     return 1;
 }
@@ -902,7 +1958,7 @@ static int pad_read(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
         memset(pad_seen, 0, sizeof pad_seen);
         memset(trigger_seen, 0, sizeof trigger_seen);
 #ifdef _WIN32
-        totk_trigger_reset();
+        ds_parts15_reset();
 #endif
         return 0;
     }
@@ -912,12 +1968,9 @@ static int pad_read(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     trigger_seen[1] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
 #ifdef _WIN32
     {
-        uint16_t vid = SDL_GetGamepadVendor(pad), pid = SDL_GetGamepadProduct(pad);
-        int is_ds = !is_steam_virtual_pad(pad) && vid == 0x054C && (pid == 0x0CE6 || pid == 0x0DF2);
-        if (is_ds && rh_is_active(pad) && rh_trigger_director_ok() && rh_hd_triggers_on())
-            totk_trigger_step(trigger_seen[0] / 32767.0f, trigger_seen[1] / 32767.0f);
-        else
-            totk_trigger_reset();
+        uint64_t now_ns = plat_now_ns();
+        int ds_act = pad_is_dualsense(pad) && rh_is_active(pad);
+        ds_parts15_step_locked(now_ns, trigger_seen[0], trigger_seen[1], ds_act, ds_act && rh_hd_triggers_on());
     }
 #endif
     *b |= input_map_pad_buttons(pd, pad_layout_get());
@@ -1224,6 +2277,10 @@ int input_host_menu_open(void) {
     return __atomic_load_n(&g_menu, __ATOMIC_RELAXED) == 1;
 }
 
+int input_is_blocked(void) {
+    return __atomic_load_n(&g_block, __ATOMIC_RELAXED) != 0;
+}
+
 // 1 while flag (g_block, g_menu) blocks the game's input; state 2 ends at the first poll with nothing held, or with
 // something still held RELEASE_WAIT_NS after closed. A stick axis counts as held as well: with the walk key the
 // keyboard's sticks move part way without setting a direction bit, so a gate that watched the buttons alone would let
@@ -1243,6 +2300,16 @@ static int blocked(volatile int32_t *flag, volatile uint64_t *closed, const char
 }
 
 void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
+#ifdef _WIN32
+    {
+        static unsigned spk_cfg_seen = ~0u;
+        unsigned ver = cfg_version();
+        if (ver != spk_cfg_seen) {
+            spk_cfg_seen = ver;
+            input_sync_speaker_routing();
+        }
+    }
+#endif
     poll_merged(buttons, lx, ly, rx, ry);
     // While quick load drives the game's load menu the pointer leaves it alone and the game gets only its presses
     if (!g_block && !g_menu && !quicksave_busy()) menu_cursor_poll(buttons);
@@ -1321,8 +2388,66 @@ int input_capture(int reset, int *id) {
     return got;
 }
 
-int input_rumble_triggers_enabled(void) {
-    return cfg_bool("TOTK_RUMBLE_TRIGGERS");
+int input_haptics_extended(void) {
+    static unsigned seen = ~0u;
+    static int ext = 1;
+    unsigned v = cfg_version();
+    if (v != seen) {
+        const char *m = cfg_value("TOTK_HAPTICS_MODE");
+        int next = cfg_bool("TOTK_HD_RUMBLE") != 0 && !(m && !strcasecmp(m, "vanilla"));
+        __atomic_store_n(&ext, next, __ATOMIC_RELEASE);
+        __atomic_store_n(&seen, v, __ATOMIC_RELEASE);
+    }
+    return __atomic_load_n(&ext, __ATOMIC_ACQUIRE);
+}
+
+int input_speaker_routing(void) {
+    static unsigned seen = ~0u;
+    static int mode = INPUT_SPEAKER_BOTH;
+    unsigned v = cfg_version();
+    if (v != seen) {
+        const char *s = cfg_value("TOTK_SPEAKER_ROUTING");
+        int next = INPUT_SPEAKER_BOTH;
+        if (s && !strcasecmp(s, "controller")) next = INPUT_SPEAKER_CONTROLLER;
+        else if (s && !strcasecmp(s, "game")) next = INPUT_SPEAKER_GAME;
+        __atomic_store_n(&mode, next, __ATOMIC_RELEASE);
+        __atomic_store_n(&seen, v, __ATOMIC_RELEASE);
+    }
+    return __atomic_load_n(&mode, __ATOMIC_ACQUIRE);
+}
+
+void input_sync_speaker_routing(void) {
+#ifdef _WIN32
+    int want = (input_haptics_extended() && input_speaker_routing() != INPUT_SPEAKER_GAME) ? 1 : 0;
+    rh_set_game_sounds_enabled(want);
+#endif
+}
+
+int input_haptics_suppressed(void) {
+    if (!input_haptics_extended()) return 1;
+    if (menu_is_open() || g_block != 0 || quicksave_busy() || freecam_state() == FREECAM_MOVE ||
+        frame_step_world_us() < 0 || menu_cursor_menu() || menu_cursor_map() ||
+        menu_cursor_dialogue() || menu_cursor_nonplay() || movie_playing() ||
+        !input_camera_playable() || input_camera_context() == INPUT_CAM_DISABLED) {
+        return 1;
+    }
+    uint64_t bm = audio_mixer_blood_moon_ns();
+    if (bm) {
+        uint64_t now = kern_now_ns();
+        if (now >= bm && (now - bm) < 1500000000ull) return 1;
+    }
+    InputGameplayState gs;
+    input_gameplay_state(&gs);
+    return (gs.flags & INPUT_PLAYER_IN_EVENT) != 0;
+}
+
+float input_audio_vcm_gain(void) {
+    if (input_haptics_suppressed()) return 0.0f;
+#ifdef _WIN32
+    return rh_native_rumble_duck_gain(120u, 80u);
+#else
+    return 0.0f;
+#endif
 }
 
 // The rumble worker. input_rumble only stores the newest request (rq) and wakes the worker; the worker sends it to the
@@ -1346,13 +2471,11 @@ static PlatThread *rumble_thread;
 
 static void rumble_write(uint16_t low, uint16_t high, uint32_t ms) {
     SDL_Gamepad *g = NULL;
-    int triggers = input_rumble_triggers_enabled();
     plat_mutex_lock(&lock);
     if (state == 1 && pad && pad_rumble) g = SDL_OpenGamepad(SDL_GetGamepadID(pad));
     plat_mutex_unlock(&lock);
     if (!g) return;
     SDL_RumbleGamepad(g, low, high, ms);
-    if (triggers) SDL_RumbleGamepadTriggers(g, high, high, ms);   // unsupported pads return false: ignored
     SDL_CloseGamepad(g);
 }
 
@@ -1629,6 +2752,7 @@ void input_shutdown(void) {
     audio_mixer_rh_flush();
     plat_mutex_lock(&lock);
 #ifdef _WIN32
+    ds_parts15_reset();
     rh_shutdown();
 #endif
     if (pad) {
@@ -1667,6 +2791,7 @@ void input_hd_set_enabled(int on) {
         if (state == 1 && pad && !is_steam_virtual_pad(pad) && !rh_is_active(pad)) rh_attach(pad);
         plat_mutex_unlock(&lock);
     }
+    input_sync_speaker_routing();
 #else
     (void)on;
 #endif

@@ -23,7 +23,10 @@
 #include "input_map.h"
 #include "input_wsys.h"
 #include "layout.h"
+#include "nvn_api.h"
 #include "platform/platform.h"
+
+int menu_is_open(void);
 
 #if __has_include("patches.h")
 #include "patches.h"
@@ -57,6 +60,7 @@ static int direct_mode(void) {
 }
 
 static uint64_t last_update;
+static volatile uint64_t last_update_frame;
 static uint64_t hand_update;
 static int accepts_mouse;
 
@@ -133,7 +137,7 @@ void input_direct_mouse_row(int32_t dx, float sensitivity, uint64_t now, InputMo
 #define HOST_MOUSE_ORBIT_STATE (RT_PATCH_PAGE + 0xf70)
 static _Thread_local uint64_t mouse_input_object;
 static volatile int32_t cam_blocked, cam_kind;
-static uint64_t cam_kind_at;
+static uint64_t cam_kind_at, surf_cam_at;
 
 // Where a game version keeps what the hooks read and write (recomp/patches-v143.txt, patches-v121.txt,
 // patches-v110.txt). The camera input update keeps its flags in w21, its input object in x20 and y in s10 across
@@ -220,11 +224,100 @@ static float wrap_degrees(float a) { return remainderf(a, 360.0f); }
 // (+0x4c when +0x28 is Invalid). Every pointer is checked before it is followed; any miss reads as "nothing".
 // 1.2.1's and 1.1.0's slot, component offset and verb numbers are not known (MouseLayout.player_root_slot 0): there the
 // player always reads as not found, so the ability camera's stick fallback keeps on-foot gains and mouse_aim_scale stays off.
-enum { VERB_BOW_FULL = 58, VERB_USE_BOW = 59, VERB_USE_SPECIAL_POWER = 61, VERB_DRAWN_BOW = 205, VERB_INVALID = 284 };
-enum { PLAYER_FOUND = 1, PLAYER_ABILITY = 2, PLAYER_BOW = 4 };
+enum {
+    VERB_GLIDE                            = 5,
+    VERB_FLOATING                         = 6,
+    VERB_FLY                              = 7,
+    VERB_CROUCH                           = 12,
+    VERB_JUMP                             = 13,
+    VERB_WATER_DIVE                       = 18,
+    VERB_AIR_DIVE                         = 19,
+    VERB_GUIDE_DIVE                       = 20,
+    VERB_RIDE                             = 24,
+    VERB_RIDE_ROBOT                       = 25,
+    VERB_RIDE_DRAGON                      = 26,
+    VERB_SURF                             = 30,
+    VERB_WAKEBOARDING                     = 31,
+    VERB_LAND                             = 32,
+    VERB_FALL                             = 33,
+    VERB_SLIDE_LAND                       = 36,
+    VERB_PRE_LIFT                         = 42,
+    VERB_LIFT                             = 43,
+    VERB_CARRY                            = 44,
+    VERB_PUT_CARRIED                      = 45,
+    VERB_THROW                            = 46,
+    VERB_THROW_WEAPON                     = 47,
+    VERB_HANGING_FLIGHT                   = 56,
+    VERB_BOW_FULL                         = 58,
+    VERB_USE_BOW                          = 59,
+    VERB_USE_SPECIAL_POWER                = 61,
+    VERB_CROUCH_MOVE                      = 63,
+    VERB_LOCK_ON_WAIT                     = 65,
+    VERB_LOCK_ON_MOVE                     = 66,
+    VERB_CLAMBER                          = 68,
+    VERB_DASH_UP                          = 69,
+    VERB_CLIMB                            = 70,
+    VERB_CLIMB_LADDER                     = 71,
+    VERB_HOVER                            = 72,
+    VERB_HOVER_TURN                       = 73,
+    VERB_HOVER_MOVE                       = 74,
+    VERB_HOVER_USE_TOOL                   = 77,
+    VERB_TALK                             = 88,
+    VERB_LISTEN                           = 89,
+    VERB_PARASAIL_GLIDE                   = 94,
+    VERB_ANIMAL_GLIDE                     = 95,
+    VERB_WATERFALL_CLIMBING               = 96,
+    VERB_SWIM                             = 97,
+    VERB_PARRY                            = 120,
+    VERB_BASIC_ATTACK                     = 129,
+    VERB_DASH_ATTACK                      = 137,
+    VERB_RANGED_ATTACK                    = 138,
+    VERB_RANGED_LARGE_ATTACK              = 139,
+    VERB_SNEAK_ATTACK                     = 140,
+    VERB_THRUST_ATTACK                    = 141,
+    VERB_HOVER_RANGED_ATTACK              = 143,
+    VERB_JUST_AVOID_ATTACK                = 144,
+    VERB_INTERRUPT_GUARD                  = 160,
+    VERB_INTERRUPT_GUARD_AND_RIPOSTE      = 161,
+    VERB_INTERRUPT_GUARD_BREAK            = 162,
+    VERB_INTERRUPT_GUARD_BREAK_SHIELD_DROP = 163,
+    VERB_INTERRUPT_GUARD_JUST_REPELLED    = 164,
+    VERB_INTERRUPT_GUARD_JUST_REPELLED_DROP = 165,
+    VERB_INTERRUPT_WAIT_FOR_EVENT_START   = 179,
+    VERB_WATER_JUMP                       = 191,
+    VERB_THROW_AWAY_SHIELD                = 196,
+    VERB_RIDE_SLED                        = 199,
+    VERB_DRAWN_BOW                        = 205,
+    VERB_LOCK_ON_FRONT_MOVE               = 209,
+    VERB_LOCK_ON_BACK_MOVE                = 210,
+    VERB_INTERRUPT_THROW_AWAY_SHIELD      = 213,
+    VERB_HOVER_DASH                       = 219,
+    VERB_THROW_MATERIAL                   = 229,
+    VERB_GUARD_KEEP                       = 248,
+    VERB_TIRED                            = 252,
+    VERB_FALL_ATTACK                      = 259,
+    VERB_INTERRUPT_SHOCK                  = 261,
+    VERB_INVALID                          = 284,
+};
+enum {
+    EQUIP_SLOT_WEAPON = 0,
+    EQUIP_SLOT_BOW    = 3,
+    EQUIP_SLOT_SHIELD = 4,
+    EQUIP_SLOT_ARROW  = 5,
+};
+enum {
+    PLAYER_FOUND     = INPUT_PLAYER_FOUND,
+    PLAYER_ABILITY   = INPUT_PLAYER_ABILITY,
+    PLAYER_BOW_HAND  = INPUT_PLAYER_BOW_HAND,
+    PLAYER_BOW_DRAWN = INPUT_PLAYER_BOW_DRAWN,
+    PLAYER_BOW       = PLAYER_BOW_HAND | PLAYER_BOW_DRAWN,
+};
 
 static int readable(uint64_t p, uint64_t n) {
     return p >= 0x10000 && p < (1ull << 47) && !(p & 7) && mem_guest_readable(p, n);
+}
+static int cstr_readable(uint64_t p, uint64_t n) {
+    return p >= 0x10000 && p < (1ull << 47) && mem_guest_readable(p, n);
 }
 static int32_t guest_s32(uint64_t at) { int32_t v; memcpy(&v, (void *)(uintptr_t)at, sizeof v); return v; }
 static int game_object(uint64_t p, uint64_t n) {   // readable, its vtable in main's image
@@ -233,148 +326,887 @@ static int game_object(uint64_t p, uint64_t n) {   // readable, its vtable in ma
     return vt >= MOD_MAIN_BASE && vt < MOD_MAIN_BASE + mouse_layout()->main_size;
 }
 
-static int player_verbs_read(int v[5]) {
-    for (int i = 0; i < 5; i++) v[i] = -1;
-    if (!mouse_layout()->player_root_slot) return 0;
-    uint64_t slot = MOD_MAIN_BASE + mouse_layout()->player_root_slot;
-    if (!readable(slot, 8)) return 0;
-    uint64_t var = guest_pointer(slot);
-    if (!readable(var, 8)) return 0;
-    uint64_t root = guest_pointer(var);
-    if (!readable(root, 0x38)) return 0;
-    uint64_t link = root + 0x20, unit = guest_pointer(link + 8);
+static int parse_bow_actor_arrows(uint64_t p, char name_out[24]) {
+    if (!cstr_readable(p, 16)) return 0;
+    const char *s = (const char *)(uintptr_t)p;
+    if (memcmp(s, "Weapon_Bow_", 11) != 0) return 0;
+    if (s[11] < '0' || s[11] > '9' || s[12] < '0' || s[12] > '9' || s[13] < '0' || s[13] > '9') return 0;
+    int num = (s[11] - '0') * 100 + (s[12] - '0') * 10 + (s[13] - '0');
+    if (name_out) {
+        size_t i = 0;
+        for (; i < 23 && cstr_readable(p + i, 1) && s[i] >= 0x20 && s[i] < 0x7f; i++) name_out[i] = s[i];
+        name_out[i] = '\0';
+    }
+    if (num == 40) return 2;                                                   // Duplex Bow (2x)
+    if (num == 9 || num == 13 || num == 26 || num == 28 || num == 32) return 3; // Lynel / Forest Dweller's / Great Eagle (3x/5x)
+    return 1;
+}
+
+static int32_t read_bow_arrows(uint64_t equip_user, int32_t bow_id) {
+    static int32_t cached_id = -1, cached_arrows = 1;
+    static int logged_bows;
+    if (bow_id == -1) return 1;
+    if (bow_id == cached_id) return cached_arrows;
+    if (!equip_user || !readable(equip_user, 0x98)) return 1;
+    uint64_t link = equip_user + 0x20 + (uint64_t)EQUIP_SLOT_BOW * 0x18;
+    uint64_t unit = guest_pointer(link + 8);
+    if (!readable(unit, 0x50) || guest_s32(unit + 0x48) != bow_id) return 1;
+    uint64_t eq_proc = guest_pointer(unit + 0x40);
+    if (!game_object(eq_proc, 0x230)) return 1;
+
+    char name_buf[24] = {0};
+    int arrows = 0;
+    const uint64_t bases[2] = {unit, eq_proc};
+    const uint64_t spans[2] = {0x98, 0x228};
+    for (int b = 0; b < 2 && !arrows; b++) {
+        for (uint64_t off = 0; off + 8 <= spans[b] && !arrows; off += 8) {
+            if (!readable(bases[b] + off, 8)) continue;
+            uint64_t p = guest_pointer(bases[b] + off);
+            arrows = parse_bow_actor_arrows(p, name_buf);
+            if (!arrows && readable(p, 0x28)) {
+                for (uint64_t ioff = 0; ioff <= 0x20 && !arrows; ioff += 8)
+                    arrows = parse_bow_actor_arrows(guest_pointer(p + ioff), name_buf);
+            }
+        }
+    }
+    if (!arrows) arrows = 1;
+    cached_id = bow_id;
+    cached_arrows = arrows;
+    if (name_buf[0] && logged_bows < 8) {
+        logged_bows++;
+        rt_log("mouse: equipped bow '%s' (id %d, multishot %dx)", name_buf, bow_id, arrows);
+    }
+    return arrows;
+}
+
+static int parse_weapon_kind(uint64_t p, char name_out[32]) {
+    if (!cstr_readable(p, 17)) return 0;
+    const char *s = (const char *)(uintptr_t)p;
+    int kind = 0;
+    if (memcmp(s, "Weapon_L", 8) == 0 && (s[8] == 's' || s[8] == 'S') && memcmp(s + 9, "word_", 5) == 0 &&
+        s[14] >= '0' && s[14] <= '9' && s[15] >= '0' && s[15] <= '9' && s[16] >= '0' && s[16] <= '9') {
+        kind = 2;   // Two-handed sword / claymore / heavy weapon
+    } else if (memcmp(s, "Weapon_Spear_", 13) == 0 &&
+               s[13] >= '0' && s[13] <= '9' && s[14] >= '0' && s[14] <= '9' && s[15] >= '0' && s[15] <= '9') {
+        kind = 2;   // Two-handed spear / halberd
+    } else if (memcmp(s, "Weapon_Sword_", 13) == 0 &&
+               s[13] >= '0' && s[13] <= '9' && s[14] >= '0' && s[14] <= '9' && s[15] >= '0' && s[15] <= '9') {
+        kind = 1;   // One-handed sword / club / rod
+    }
+    if (!kind) return 0;
+    if (name_out) {
+        size_t i = 0;
+        for (; i < 31 && cstr_readable(p + i, 1) && s[i] >= 0x20 && s[i] < 0x7f; i++) name_out[i] = s[i];
+        name_out[i] = '\0';
+    }
+    return kind;
+}
+
+static int read_weapon_two_handed(uint64_t equip_user, int32_t wep_id) {
+    static int32_t cached_id = -1;
+    static int cached_kind = 0;
+    static int logged_weps = 0;
+    if (wep_id == -1) return 0;
+    if (wep_id == cached_id) return cached_kind == 2;
+    if (!equip_user || !readable(equip_user, 0x98)) return 0;
+    uint64_t link = equip_user + 0x20 + (uint64_t)EQUIP_SLOT_WEAPON * 0x18;
+    uint64_t unit = guest_pointer(link + 8);
+    if (!readable(unit, 0x50) || guest_s32(unit + 0x48) != wep_id) return 0;
+    uint64_t eq_proc = guest_pointer(unit + 0x40);
+    if (!game_object(eq_proc, 0x230)) return 0;
+
+    char name_buf[32] = {0};
+    int kind = 0;
+    const uint64_t bases[2] = {unit, eq_proc};
+    const uint64_t spans[2] = {0x98, 0x228};
+    for (int b = 0; b < 2 && !kind; b++) {
+        for (uint64_t off = 0; off + 8 <= spans[b] && !kind; off += 8) {
+            if (!readable(bases[b] + off, 8)) continue;
+            uint64_t p = guest_pointer(bases[b] + off);
+            kind = parse_weapon_kind(p, name_buf);
+            if (!kind && readable(p, 0x28)) {
+                for (uint64_t ioff = 0; ioff <= 0x20 && !kind; ioff += 8)
+                    kind = parse_weapon_kind(guest_pointer(p + ioff), name_buf);
+            }
+        }
+    }
+    cached_id = wep_id;
+    cached_kind = kind;
+    if (name_buf[0] && logged_weps < 24) {
+        logged_weps++;
+        rt_log("mouse: equipped weapon '%s' (id %d, %s)", name_buf, wep_id, kind == 2 ? "2H" : "1H");
+    }
+    return kind == 2;
+}
+
+static int is_non_bow_verb(int32_t v) {
+    switch (v) {
+    case VERB_WATER_DIVE: case VERB_AIR_DIVE: case VERB_GUIDE_DIVE:
+    case VERB_PRE_LIFT: case VERB_LIFT: case VERB_CARRY: case VERB_PUT_CARRIED:
+    case VERB_THROW: case VERB_THROW_WEAPON: case VERB_THROW_MATERIAL:
+    case VERB_HANGING_FLIGHT: case VERB_CLAMBER: case VERB_DASH_UP:
+    case VERB_CLIMB: case VERB_CLIMB_LADDER:
+    case VERB_TALK: case VERB_LISTEN: case VERB_INTERRUPT_WAIT_FOR_EVENT_START:
+    case VERB_WATERFALL_CLIMBING: case VERB_SWIM: case VERB_WATER_JUMP:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int is_non_shield_verb(int32_t v) {
+    switch (v) {
+    case VERB_GLIDE: case VERB_FLOATING: case VERB_FLY:
+    case VERB_WATER_DIVE: case VERB_AIR_DIVE: case VERB_GUIDE_DIVE:
+    case VERB_SURF: case VERB_WAKEBOARDING:
+    case VERB_PRE_LIFT: case VERB_LIFT: case VERB_CARRY: case VERB_PUT_CARRIED:
+    case VERB_THROW: case VERB_THROW_WEAPON: case VERB_THROW_MATERIAL:
+    case VERB_HANGING_FLIGHT: case VERB_CLAMBER: case VERB_DASH_UP:
+    case VERB_CLIMB: case VERB_CLIMB_LADDER:
+    case VERB_TALK: case VERB_LISTEN: case VERB_INTERRUPT_WAIT_FOR_EVENT_START:
+    case VERB_PARASAIL_GLIDE: case VERB_ANIMAL_GLIDE:
+    case VERB_WATERFALL_CLIMBING: case VERB_SWIM: case VERB_WATER_JUMP:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int equip_slot_read(uint64_t equip_user, int slot, int32_t *actor_id_out, int *drawn_out, int *dead_out,
+                           int32_t *hp_out, int32_t *hp_max_out) {
+    *actor_id_out = -1;
+    *drawn_out = 0;
+    *dead_out = 0;
+    *hp_out = -1;
+    *hp_max_out = -1;
+    if (!equip_user || slot < 0 || slot > 7 || !readable(equip_user, 0x20 + ((uint64_t)slot + 1) * 0x18)) return 0;
+    uint64_t link = equip_user + 0x20 + (uint64_t)slot * 0x18;
     int32_t id = guest_s32(link + 0x10);
+    uint64_t unit = guest_pointer(link + 8);
     if (id == -1 || !readable(unit, 0x50) || guest_s32(unit + 0x48) != id) return 0;
-    uint64_t proc = guest_pointer(unit + 0x40);
-    if (!game_object(proc, 0x230) || (uint32_t)(guest_s32(proc + 0x24) - 7) < 5) return 0;
-    uint64_t comps = guest_pointer(proc + 0x228);
-    if (!readable(comps, 0x160)) return 0;
-    uint64_t as = guest_pointer(comps + 0x158);
-    if (!game_object(as, 0x1f0 + 5 * 8)) return 0;
-    for (int i = 0; i < 5; i++) {
-        uint64_t s = guest_pointer(as + 0x1f0 + 8ull * i);
-        if (!readable(s, 0x50)) continue;
-        int32_t verb = guest_s32(s + 0x28);
-        if (verb == VERB_INVALID) verb = guest_s32(s + 0x4c);
-        v[i] = verb;
+    uint64_t eq_proc = guest_pointer(unit + 0x40);
+    if (!game_object(eq_proc, 0x230) || (uint32_t)(guest_s32(eq_proc + 0x24) - 7) < 5) return 0;
+    *actor_id_out = id;
+
+    int hidden = 0;
+    if (readable(equip_user + 0x4620, 8))
+        hidden = (*(const uint8_t *)(uintptr_t)(equip_user + 0x4620 + (uint64_t)slot) & 2u) != 0;
+
+    uint64_t eq_comps = guest_pointer(eq_proc + 0x228);
+    if (readable(eq_comps, 0x300)) {
+        uint64_t eq_comp = guest_pointer(eq_comps + 0x208);
+        if (game_object(eq_comp, 0x3d8)) {
+            uint8_t vis = *(const uint8_t *)(uintptr_t)(eq_comp + 0x3d0);
+            int32_t state = guest_s32(eq_comp + 0x3d4);
+            if (!hidden && (vis & 1u) != 0 && state == 1) *drawn_out = 1;
+        }
+        uint64_t life_comp = guest_pointer(eq_comps + 0x2f8);
+        if (game_object(life_comp, 0x1840)) {
+            uint64_t cur_p = guest_pointer(life_comp + 0x1830);
+            if (readable(cur_p, 0x10)) {
+                int32_t hp = guest_s32(cur_p + 8);
+                if (hp >= 0 && hp <= 100000) *hp_out = hp;
+            }
+            uint64_t max_p = guest_pointer(life_comp + 0x1838);
+            if (readable(max_p, 0x10)) {
+                int32_t hp_max = guest_s32(max_p + 8);
+                if (hp_max > 0 && hp_max <= 100000) *hp_max_out = hp_max;
+            }
+        }
+        uint64_t dead_comp = guest_pointer(eq_comps + 0x1c8);
+        if (game_object(dead_comp, 0x28)) {
+            uint32_t lf = (uint32_t)guest_s32(dead_comp + 0x20);
+            if ((lf & 0xeu) != 0 && (lf & 0xc000u) != 0x4000u) *dead_out = 1;
+        }
     }
     return 1;
 }
 
-static uint32_t player_state_from_verbs(int found, const int v[5]) {
-    if (!found) return 0;
-    uint32_t f = PLAYER_FOUND;
-    for (int i = 0; i < 5; i++) {
-        if (v[i] == VERB_USE_SPECIAL_POWER) f |= PLAYER_ABILITY;
-        if (v[i] == VERB_USE_BOW || v[i] == VERB_DRAWN_BOW) f |= PLAYER_BOW;
-    }
-    return f;
+static uint64_t read_equip_attachment(uint64_t equip_user, int slot, int32_t expected_id) {
+    if (expected_id == -1 || !equip_user || slot < 0 || slot > 7 ||
+        !readable(equip_user, 0x20 + ((uint64_t)slot + 1) * 0x18))
+        return 0;
+    uint64_t link = equip_user + 0x20 + (uint64_t)slot * 0x18;
+    uint64_t unit = guest_pointer(link + 8);
+    if (!readable(unit, 0x50) || guest_s32(unit + 0x48) != expected_id) return 0;
+    uint64_t eq_proc = guest_pointer(unit + 0x40);
+    if (!game_object(eq_proc, 0x230) || (uint32_t)(guest_s32(eq_proc + 0x24) - 7) < 5) return 0;
+    uint64_t eq_comps = guest_pointer(eq_proc + 0x228);
+    if (!readable(eq_comps, 0x48)) return 0;
+    uint64_t att_comp = guest_pointer(eq_comps + 0x40);
+    if (!readable(att_comp, 0x20)) return 0;
+    uint64_t att_node = guest_pointer(att_comp + 0x18);
+    if (!readable(att_node, 0x20)) return 0;
+    uint64_t att_actor = guest_pointer(att_node + 0x18);
+    if (!game_object(att_actor, 0x230) || (uint32_t)(guest_s32(att_actor + 0x24) - 7) < 5) return 0;
+    return att_actor;
 }
 
-static uint32_t player_state(int *found_out, int v_out[5]) {
-    int v[5];
-    int found = player_verbs_read(v);
-    if (found_out) *found_out = found;
-    if (v_out) memcpy(v_out, v, sizeof v);
-    return player_state_from_verbs(found, v);
-}
-
-enum { VERB_GUARD = 57 };
-static const uint64_t PLAYER_POLL_NS = 50000000ull;        // 50 ms
-static const uint64_t PLAYER_POLL_GUARD_NS = 16000000ull;  // 16 ms while guarding (verb 57)
-static const uint64_t BOW_SOUND_WINDOW_NS = 500000000ull;  // 500 ms grace window for Bow_Release / *Arrow_
-
-static PlatMutex player_lock = PLAT_MUTEX_INIT;
-static struct {
-    uint64_t at;
-    uint64_t last_bow_ns;
-    uint32_t f;
-    int found;
-    int verbs[5];
-    int last_logged_verbs[5];
-    int verb_lines;
-    uint32_t last_state_log;
-    int state_lines;
-} player_cache = {
-    .verbs = {-1, -1, -1, -1, -1},
-    .last_logged_verbs = {-2, -2, -2, -2, -2},
-    .last_state_log = ~0u,
-};
-
-static void player_refresh_locked(void) {
-    uint64_t now = plat_now_ns();
-    uint64_t period = PLAYER_POLL_NS;
-    if (player_cache.found) {
-        for (int i = 0; i < 5; i++) {
-            if (player_cache.verbs[i] == VERB_GUARD) {
-                period = PLAYER_POLL_GUARD_NS;
-                break;
-            }
+static int cstr_contains_ci(const char *hay, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (!nlen) return 1;
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        for (; i < nlen && p[i]; i++) {
+            unsigned char a = (unsigned char)p[i], b = (unsigned char)needle[i];
+            if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
+            if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
+            if (a != b) break;
         }
+        if (i == nlen) return 1;
     }
-    if (player_cache.at && now - player_cache.at < period) return;
-    player_cache.at = now;
-    int v[5];
+    return 0;
+}
+
+static int parse_fuse_actor_name(uint64_t p, char name_out[48]) {
+    static const char *const prefixes[] = {
+        "Item_", "SpObj_", "Weapon_", "AsbObj_", "FldObj_", "DgnObj_", "SkyObj_",
+        "MinusObj_", "Obj_", "TwnObj_", "Enemy_", "Npc_", "Animal_", "Armor_",
+    };
+    if (!cstr_readable(p, 8)) return 0;
+    const char *s = (const char *)(uintptr_t)p;
+    int matched = 0;
+    for (size_t i = 0; i < sizeof prefixes / sizeof *prefixes; i++) {
+        size_t len = strlen(prefixes[i]);
+        if (memcmp(s, prefixes[i], len) == 0) { matched = 1; break; }
+    }
+    if (!matched) return 0;
+    size_t i = 0;
+    for (; i < 47 && cstr_readable(p + i, 1) && s[i] >= 0x20 && s[i] < 0x7f; i++) name_out[i] = s[i];
+    name_out[i] = '\0';
+    return i > 0;
+}
+
+static int classify_fuse_actor_heavy(uint64_t att_actor, int target, char name_out[48]) {
+    static const char *const heavy_kw[] = {
+        "Rock", "Boulder", "Stone", "Iron", "Metal", "Steel", "Anvil", "Box", "Crate",
+        "Barrel", "Cart", "Sled", "Wheel", "Block", "Log", "Slab", "Board", "Ball",
+        "Hammer", "Cannon", "Golem", "Talus", "Hinox", "Lynel", "Gleeok", "Molduga", "Frox",
+    };
+    static const char *const heavy_prefixes[] = {
+        "SpObj_", "Weapon_", "AsbObj_", "FldObj_", "DgnObj_", "SkyObj_", "MinusObj_", "TwnObj_", "Obj_",
+    };
+    name_out[0] = '\0';
     int found = 0;
-    uint32_t f = player_state(&found, v);
-    player_cache.found = found;
-    player_cache.f = f;
-    memcpy(player_cache.verbs, v, sizeof v);
-    if (found) {
-        for (int i = 0; i < 5; i++) {
-            if (v[i] == VERB_BOW_FULL || v[i] == VERB_USE_BOW || v[i] == VERB_DRAWN_BOW) {
-                player_cache.last_bow_ns = now;
-                break;
-            }
+    for (uint64_t off = 0; off + 8 <= 0x228 && !found; off += 8) {
+        if (!readable(att_actor + off, 8)) continue;
+        uint64_t p = guest_pointer(att_actor + off);
+        found = parse_fuse_actor_name(p, name_out);
+        if (!found && readable(p, 0x28)) {
+            for (uint64_t ioff = 0; ioff <= 0x20 && !found; ioff += 8)
+                found = parse_fuse_actor_name(guest_pointer(p + ioff), name_out);
         }
     }
-    if (f != player_cache.last_state_log && player_cache.state_lines < 40) {
-        player_cache.state_lines++;
-        rt_log("mouse: player %s%s%s", f & PLAYER_FOUND ? "found" : "not found",
-               f & PLAYER_ABILITY ? ", using an ability (ability camera gains)" : "",
-               f & PLAYER_BOW ? ", bow in hand" : "");
+    if (!found) return 0;
+    if (target == INPUT_FUSE_TARGET_ARROW) {
+        static const char *const arrow_heavy_kw[] = {
+            "Rock", "Boulder", "Stone", "Metal", "Iron", "Cannon",
+            "Golem", "Talus", "Lynel", "Hinox", "Gleeok", "Molduga", "Frox",
+        };
+        for (size_t i = 0; i < sizeof arrow_heavy_kw / sizeof *arrow_heavy_kw; i++)
+            if (cstr_contains_ci(name_out, arrow_heavy_kw[i])) return 1;
+        return 0;
     }
-    player_cache.last_state_log = f;
+    for (size_t i = 0; i < sizeof heavy_prefixes / sizeof *heavy_prefixes; i++) {
+        size_t len = strlen(heavy_prefixes[i]);
+        if (memcmp(name_out, heavy_prefixes[i], len) == 0) return 1;
+    }
+    if (memcmp(name_out, "Item_", 5) == 0) {
+        if (cstr_contains_ci(name_out, "Heart")) return 1;
+        for (size_t i = 0; i < sizeof heavy_kw / sizeof *heavy_kw; i++)
+            if (cstr_contains_ci(name_out, heavy_kw[i])) return 1;
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof heavy_kw / sizeof *heavy_kw; i++)
+        if (cstr_contains_ci(name_out, heavy_kw[i])) return 1;
+    return 0;
+}
 
+static const uint64_t BOW_SOUND_WINDOW_NS = 500000000ull;   // 500 ms grace window for Bow_Release / *Arrow_
+static PlatMutex gs_lock = PLAT_MUTEX_INIT;
+static volatile uint32_t pending_gameplay_events;
+static int cached_verbs_found;
+static int cached_verbs[5] = {-1, -1, -1, -1, -1};
+static uint64_t cached_last_bow_ns;
+
+static uint32_t player_state_sample(InputGameplayState *gs_out, uint32_t *events_out) {
+    InputGameplayState gs = {.bow_hp = -1, .bow_hp_max = -1, .bow_arrows = 1, .shield_hp = -1, .shield_hp_max = -1};
+    uint32_t ev = 0;
+    int v_arr[5] = {-1, -1, -1, -1, -1};
+    if (!mouse_layout()->player_root_slot) goto out_empty;
+    uint64_t slot = MOD_MAIN_BASE + mouse_layout()->player_root_slot;
+    if (!readable(slot, 8)) goto out_empty;
+    uint64_t var = guest_pointer(slot);
+    if (!readable(var, 8)) goto out_empty;
+    uint64_t root = guest_pointer(var);
+    if (!readable(root, 0x38)) goto out_empty;
+    uint64_t link = root + 0x20, unit = guest_pointer(link + 8);
+    int32_t id = guest_s32(link + 0x10);
+    if (id == -1 || !readable(unit, 0x50) || guest_s32(unit + 0x48) != id) goto out_empty;
+    uint64_t proc = guest_pointer(unit + 0x40);
+    if (!game_object(proc, 0x230) || (uint32_t)(guest_s32(proc + 0x24) - 7) < 5) goto out_empty;
+    uint64_t comps = guest_pointer(proc + 0x228);
+    if (!readable(comps, 0x238)) goto out_empty;
+    uint64_t as = guest_pointer(comps + 0x158);
+    if (!game_object(as, 0x1f0 + 5 * 8)) goto out_empty;
+
+    uint32_t f = INPUT_PLAYER_FOUND;
+    int verb_ability = 0, verb_bow_full = 0, verb_use_bow = 0, verb_drawn_bow = 0, verb_ranged_atk = 0;
+    int verb_surf = 0, verb_guard_keep = 0, verb_parry = 0, verb_guard_impact = 0;
+    int verb_disarm = 0, verb_non_bow = 0, verb_non_shield = 0, verb_airborne = 0, verb_event = 0, verb_lock_on = 0;
+    int verb_no_sprint = 0, verb_swim = 0, verb_land = 0;
+    int verb_ride = 0, verb_glide = 0, verb_climb = 0, verb_ladder = 0, verb_dive = 0;
+    for (int i = 0; i < 5; i++) {
+        uint64_t s = guest_pointer(as + 0x1f0 + 8ull * i);
+        if (!readable(s, 0x50)) continue;
+        int32_t v = guest_s32(s + 0x28);
+        if (v == VERB_INVALID) v = guest_s32(s + 0x4c);
+        v_arr[i] = v;
+        if (v == VERB_USE_SPECIAL_POWER) verb_ability = 1;
+        else if (v == VERB_BOW_FULL) verb_bow_full = 1;
+        else if (v == VERB_USE_BOW) verb_use_bow = 1;
+        else if (v == VERB_DRAWN_BOW) verb_drawn_bow = 1;
+        else if (v == VERB_RANGED_ATTACK || v == VERB_RANGED_LARGE_ATTACK || v == VERB_HOVER_RANGED_ATTACK) verb_ranged_atk = 1;
+        else if (v == VERB_SURF || v == VERB_WAKEBOARDING) verb_surf = 1;
+        else if (v == VERB_GUARD_KEEP) verb_guard_keep = 1;
+        else if (v == VERB_PARRY) verb_parry = 1;
+        else if (v == VERB_LOCK_ON_WAIT || v == VERB_LOCK_ON_MOVE ||
+                 v == VERB_LOCK_ON_FRONT_MOVE || v == VERB_LOCK_ON_BACK_MOVE) verb_lock_on = 1;
+        else if (v == VERB_INTERRUPT_GUARD || v == VERB_INTERRUPT_GUARD_AND_RIPOSTE ||
+                 v == VERB_INTERRUPT_GUARD_BREAK || v == VERB_INTERRUPT_GUARD_JUST_REPELLED ||
+                 v == VERB_INTERRUPT_GUARD_JUST_REPELLED_DROP) verb_guard_impact = 1;
+        else if (v == VERB_INTERRUPT_GUARD_BREAK_SHIELD_DROP || v == VERB_THROW_AWAY_SHIELD ||
+                 v == VERB_INTERRUPT_THROW_AWAY_SHIELD || v == VERB_INTERRUPT_SHOCK) verb_disarm = 1;
+        else if (v == VERB_TALK || v == VERB_LISTEN || v == VERB_INTERRUPT_WAIT_FOR_EVENT_START) verb_event = 1;
+        if (is_non_bow_verb(v)) verb_non_bow = 1;
+        if (is_non_shield_verb(v)) verb_non_shield = 1;
+        if (v == VERB_JUMP || v == VERB_FALL || v == VERB_FALL_ATTACK || v == VERB_HOVER || v == VERB_HOVER_TURN ||
+            v == VERB_HOVER_MOVE || v == VERB_HOVER_USE_TOOL || v == VERB_HOVER_RANGED_ATTACK || v == VERB_HOVER_DASH ||
+            v == VERB_GLIDE || v == VERB_PARASAIL_GLIDE || v == VERB_AIR_DIVE)
+            verb_airborne = 1;
+        if (v == VERB_CROUCH || v == VERB_CROUCH_MOVE || v == VERB_RIDE || v == VERB_RIDE_ROBOT ||
+            v == VERB_RIDE_DRAGON || v == VERB_RIDE_SLED || v == VERB_TIRED)
+            verb_no_sprint = 1;
+        if (v == VERB_RIDE) verb_ride = 1;
+        if (v == VERB_GLIDE || v == VERB_PARASAIL_GLIDE || v == VERB_HANGING_FLIGHT) verb_glide = 1;
+        if (v == VERB_AIR_DIVE || v == VERB_GUIDE_DIVE || v == VERB_FALL_ATTACK) verb_dive = 1;
+        if (v == VERB_CLIMB || v == VERB_CLAMBER || v == VERB_DASH_UP) verb_climb = 1;
+        if (v == VERB_CLIMB_LADDER) verb_ladder = 1;
+        if (v == VERB_SWIM || v == VERB_WATER_DIVE || v == VERB_WATER_JUMP) verb_swim = 1;
+        if (v == VERB_LAND || v == VERB_SLIDE_LAND) verb_land = 1;
+    }
+
+    int req_guard = ((*(const uint8_t *)(uintptr_t)(as + 0x24) >> 5) & 1u) != 0;
+
+    int fuse_aim = 0;
+    if (readable(comps + 0x478, 8)) {
+        uint64_t sp = guest_pointer(comps + 0x478);
+        if (game_object(sp, 0x80) && guest_s32(sp + 0x6c) == 2) {
+            uint8_t sp79 = *(const uint8_t *)(uintptr_t)(sp + 0x79);
+            uint64_t fuse_mod = guest_pointer(sp + 0x30);
+            if ((sp79 & 2u) != 0 || (fuse_mod && readable(fuse_mod, 0x10) && guest_s32(fuse_mod + 0x8) != 0))
+                fuse_aim = 1;
+        }
+    }
+
+    uint64_t equip_user = guest_pointer(comps + 0x230);
+    if (!game_object(equip_user, 0xb0)) equip_user = 0;
+
+    int32_t wep_id = -1, bow_id = -1, shield_id = -1, arrow_id = -1;
+    int wep_drawn = 0, wep_dead = 0;
+    int32_t wep_hp = -1, wep_hp_max = -1;
+    int bow_drawn = 0, bow_dead = 0;
+    int shield_drawn = 0, shield_dead = 0;
+    int arrow_drawn = 0, arrow_dead = 0;
+    int32_t arrow_hp = -1, arrow_hp_max = -1;
+
+    int wep_equipped = equip_slot_read(equip_user, EQUIP_SLOT_WEAPON, &wep_id, &wep_drawn, &wep_dead, &wep_hp, &wep_hp_max);
+    int bow_equipped = equip_slot_read(equip_user, EQUIP_SLOT_BOW, &bow_id, &bow_drawn, &bow_dead, &gs.bow_hp, &gs.bow_hp_max);
+    int shield_equipped = equip_slot_read(equip_user, EQUIP_SLOT_SHIELD, &shield_id, &shield_drawn, &shield_dead,
+                                          &gs.shield_hp, &gs.shield_hp_max);
+    int arrow_equipped = equip_slot_read(equip_user, EQUIP_SLOT_ARROW, &arrow_id, &arrow_drawn, &arrow_dead,
+                                         &arrow_hp, &arrow_hp_max);
+    int wep_two_handed = wep_equipped ? read_weapon_two_handed(equip_user, wep_id) : 0;
+    if (shield_equipped && shield_dead) gs.shield_hp = 0;
+    if (bow_equipped && bow_dead) gs.bow_hp = 0;
+    if (bow_equipped) gs.bow_arrows = read_bow_arrows(equip_user, bow_id);
+    uint64_t wep_att = wep_equipped ? read_equip_attachment(equip_user, EQUIP_SLOT_WEAPON, wep_id) : 0;
+    uint64_t shield_att = shield_equipped ? read_equip_attachment(equip_user, EQUIP_SLOT_SHIELD, shield_id) : 0;
+    uint64_t arrow_att = arrow_equipped ? read_equip_attachment(equip_user, EQUIP_SLOT_ARROW, arrow_id) : 0;
+
+    int bow_charging = 0, bow_shot_flag = 0;
+    if (equip_user && readable(equip_user + 0x960, 8)) {
+        uint32_t w960 = (uint32_t)guest_s32(equip_user + 0x960);
+        uint8_t b965 = *(const uint8_t *)(uintptr_t)(equip_user + 0x965);
+        bow_charging = b965 != 0 || (w960 & 0x20u) != 0;
+        bow_shot_flag = (w960 & 0x0400u) != 0;   // +0x961 bit 2: arrow-shot flag read by BowComponent
+    }
+
+    uint64_t now = plat_now_ns();
+    uint64_t sat = __atomic_load_n(&surf_cam_at, __ATOMIC_ACQUIRE);
+    int surf_cam = sat && now - sat < 150000000ull;
+
+    cached_verbs_found = 1;
+    memcpy(cached_verbs, v_arr, sizeof v_arr);
+    if (verb_bow_full || verb_use_bow || verb_drawn_bow) cached_last_bow_ns = now;
+
+    static int last_logged_verbs[5] = {-2, -2, -2, -2, -2};
+    static int verb_lines;
     static int verb_log_env = -1;
     if (verb_log_env < 0) {
         const char *e = getenv("TOTK_RH_VERB_LOG");
         verb_log_env = (e && !strcmp(e, "1")) ? 1 : 0;
     }
-    if (verb_log_env && memcmp(v, player_cache.last_logged_verbs, sizeof v) && player_cache.verb_lines < 20000) {
-        player_cache.verb_lines++;
+    if (verb_log_env && memcmp(v_arr, last_logged_verbs, sizeof v_arr) && verb_lines < 20000) {
+        verb_lines++;
         uint64_t base = rt_guest_start_ns;
         uint64_t ms = (base && now >= base) ? (now - base) / 1000000ull : 0;
-        rt_log("rh verbs: %llu %d %d %d %d %d", (unsigned long long)ms, v[0], v[1], v[2], v[3], v[4]);
-        memcpy(player_cache.last_logged_verbs, v, sizeof v);
+        rt_log("rh verbs: %llu %d %d %d %d %d", (unsigned long long)ms, v_arr[0], v_arr[1], v_arr[2], v_arr[3], v_arr[4]);
+        memcpy(last_logged_verbs, v_arr, sizeof v_arr);
     }
+
+    if (verb_ability || fuse_aim) f |= INPUT_PLAYER_ABILITY;
+    if (fuse_aim) f |= INPUT_PLAYER_FUSE_AIM;
+    if (verb_surf || surf_cam) f |= INPUT_PLAYER_SHIELD_SURF;
+    if (verb_event) f |= INPUT_PLAYER_IN_EVENT;
+    if (wep_equipped && wep_drawn) {
+        f |= INPUT_PLAYER_WEAPON_DRAWN;
+        if (wep_two_handed) f |= INPUT_PLAYER_TWO_HAND_WEAPON;
+    }
+    if (verb_airborne) f |= INPUT_PLAYER_AIRBORNE;
+    if (verb_lock_on) f |= INPUT_PLAYER_LOCK_ON;
+    if (verb_non_bow) f |= INPUT_PLAYER_NON_BOW_ACTION;
+    if (verb_non_shield && !verb_parry) f |= INPUT_PLAYER_NON_SHIELD_ACTION;
+    if (verb_airborne && bow_equipped && (bow_drawn || verb_use_bow || verb_drawn_bow || bow_charging || verb_ranged_atk))
+        f |= INPUT_PLAYER_AIRBORNE_BOW;
+    if (bow_equipped) {
+        f |= INPUT_PLAYER_BOW_EQUIPPED;
+        if (verb_use_bow && !verb_non_bow) f |= INPUT_PLAYER_BOW_USING;
+        if (verb_drawn_bow && !verb_non_bow) f |= INPUT_PLAYER_BOW_DRAWN;
+        if ((bow_charging || verb_drawn_bow) && !verb_non_bow) f |= INPUT_PLAYER_BOW_CHARGING;
+        if (!verb_non_bow && (bow_drawn || verb_use_bow || verb_drawn_bow || bow_charging) &&
+            !(wep_equipped && wep_drawn && !verb_use_bow && !verb_drawn_bow && !bow_charging))
+            f |= INPUT_PLAYER_BOW_HAND;
+    }
+    if (shield_equipped) {
+        f |= INPUT_PLAYER_SHIELD_EQUIPPED;
+        if (shield_drawn) f |= INPUT_PLAYER_SHIELD_DRAWN;
+        if (verb_parry) f |= INPUT_PLAYER_SHIELD_PARRY;
+        if (verb_guard_impact) f |= INPUT_PLAYER_SHIELD_IMPACT;
+        if (gs.shield_hp != 0 &&
+            !(f & (INPUT_PLAYER_BOW_HAND | INPUT_PLAYER_BOW_DRAWN |
+                   INPUT_PLAYER_BOW_USING | INPUT_PLAYER_BOW_CHARGING |
+                   INPUT_PLAYER_TWO_HAND_WEAPON | INPUT_PLAYER_AIRBORNE |
+                   INPUT_PLAYER_NON_SHIELD_ACTION | INPUT_PLAYER_AIRBORNE_BOW |
+                   INPUT_PLAYER_ABILITY | INPUT_PLAYER_SHIELD_SURF | INPUT_PLAYER_IN_EVENT)) &&
+            (shield_drawn || verb_guard_keep || verb_guard_impact || verb_parry || req_guard || verb_lock_on))
+            f |= INPUT_PLAYER_SHIELD_GUARD;
+    }
+
+    int in_nonplay = menu_is_open() || menu_cursor_nonplay() || movie_playing() || verb_event ||
+                     !input_camera_playable() || menu_ui_open("Pouch_00") ||
+                     menu_ui_open("LoadingFade_00") || menu_ui_open("EventFade_00");
+    if (!in_nonplay && verb_swim) f |= INPUT_PLAYER_SWIMMING;
+    if (!in_nonplay && verb_land && !verb_swim) f |= INPUT_PLAYER_LANDING;
+    if (!in_nonplay && verb_ride) f |= INPUT_PLAYER_RIDING;
+    if (!in_nonplay && verb_glide) f |= INPUT_PLAYER_GLIDING;
+    if (!in_nonplay && verb_climb && !verb_ladder) f |= INPUT_PLAYER_CLIMBING;
+    if (!in_nonplay && verb_ladder) f |= INPUT_PLAYER_LADDER;
+    if (!in_nonplay && verb_dive && !verb_glide && !verb_swim) f |= INPUT_PLAYER_FAST_DIVE;
+
+    static uint64_t sprint_last_raw_ns;
+    int sprinting = 0, dbg_hold = 0, dbg_ad8 = 0;
+    float dbg_stk = 0.0f;
+    if (!in_nonplay && !verb_airborne && !verb_surf && !surf_cam && !verb_non_shield && !verb_no_sprint &&
+        readable(comps + 0x3a8, 8)) {
+        uint64_t player_comp = guest_pointer(comps + 0x3a8);
+        if (game_object(player_comp, 0x1460)) {
+            uint8_t b_e51 = *(const uint8_t *)(uintptr_t)(player_comp + 0xe51);
+            uint8_t b_ad8 = *(const uint8_t *)(uintptr_t)(player_comp + 0xad8);
+            uint8_t b_13e8 = *(const uint8_t *)(uintptr_t)(player_comp + 0x13e8);
+            uint32_t w_13a0 = (uint32_t)guest_s32(player_comp + 0x13a0);
+            float stick_mag = guest_float(player_comp + 0xf48);
+            uint64_t hold_ptr = guest_pointer(player_comp + 0x48);
+            int dash_hold = readable(hold_ptr, 8) && ((guest_pointer(hold_ptr) >> 1) & 1u) != 0;
+            int dash_flag = (b_ad8 & 1u) != 0 && (b_e51 & (1u << 2)) == 0;
+            int stamina_ok = (b_13e8 & 1u) == 0 && (w_13a0 & 3u) == 0;
+            int stick_moving = isfinite(stick_mag) && stick_mag > 0.05f;
+            dbg_hold = dash_hold;
+            dbg_ad8 = (int)(b_ad8 & 1u);
+            dbg_stk = isfinite(stick_mag) ? stick_mag : 0.0f;
+            if (!dash_hold || !stamina_ok || !stick_moving) {
+                sprint_last_raw_ns = 0;
+            } else if (dash_flag) {
+                sprint_last_raw_ns = now;
+                sprinting = 1;
+            } else if (sprint_last_raw_ns && now >= sprint_last_raw_ns &&
+                       now - sprint_last_raw_ns < 135000000ull) {
+                sprinting = 1;
+            }
+        } else {
+            sprint_last_raw_ns = 0;
+        }
+    } else {
+        sprint_last_raw_ns = 0;
+    }
+    if (sprinting) f |= INPUT_PLAYER_SPRINTING;
+    {
+        /* TEMP_RH_VCM_DBG: remove before final build/commit */
+        static int prev_sprint_dbg = -1;
+        static int sprint_dbg_n;
+        if (sprinting != prev_sprint_dbg && sprint_dbg_n < 40) {
+            if (prev_sprint_dbg != -1 || sprinting) {
+                sprint_dbg_n++;
+                rt_log("[rh vcm dbg] sprint %d -> %d (hold=%d ad8=%d stk=%.2f verbs=%d,%d,%d)",
+                       prev_sprint_dbg < 0 ? 0 : prev_sprint_dbg, sprinting,
+                       dbg_hold, dbg_ad8, dbg_stk, v_arr[0], v_arr[1], v_arr[2]);
+            }
+            prev_sprint_dbg = sprinting;
+        }
+    }
+
+    static int32_t prev_bow_id = -1, prev_bow_hp = -1, prev_bow_broken_id = -1;
+    static uint64_t prev_bow_active_ns;
+    static int32_t prev_shield_id = -1, prev_shield_hp = -1, prev_shield_broken_id = -1;
+    static uint64_t prev_shield_active_ns;
+    static int prev_shield_impact;
+    static int prev_bow_charging, prev_bow_shot_flag;
+    static int32_t prev_wep_id = -1;
+    static uint64_t prev_wep_att, prev_shield_att, prev_arrow_att;
+    static int prev_in_nonplay = 1;
+    static int32_t last_fuse_heavy, last_fuse_target;
+    static int logged_fuse_attach;
+    static float surf_prev_pos[3];
+    static int surf_has_pos;
+    static uint64_t surf_prev_pos_ns;
+    static float surf_vx, surf_vy, surf_vz, surf_horiz_spd, surf_peak_spd, surf_prev_vy;
+    static int surf_freefall_ticks, surf_phys_airborne;
+    static uint64_t surf_last_active_ns, surf_last_bump_ns;
+    static uint32_t surf_last_wear_ms;
+    static float surf_last_bump_intensity;
+
+    uint32_t now_ms = (uint32_t)(now / 1000000ull);
+    float cur_pos[3] = {0.0f, 0.0f, 0.0f};
+    int has_cur_pos = cstr_readable(proc + 0x2b4, 12);
+    if (has_cur_pos) {
+        cur_pos[0] = guest_float(proc + 0x2b4 + 0);
+        cur_pos[1] = guest_float(proc + 0x2b4 + 4);
+        cur_pos[2] = guest_float(proc + 0x2b4 + 8);
+        if (!isfinite(cur_pos[0]) || !isfinite(cur_pos[1]) || !isfinite(cur_pos[2]) ||
+            (fabsf(cur_pos[0]) + fabsf(cur_pos[2])) < 0.5f) {
+            has_cur_pos = 0;
+        }
+    }
+    int surf_active_now = (f & INPUT_PLAYER_SHIELD_SURF) != 0;
+    if (!in_nonplay && (surf_active_now || (surf_last_active_ns && now - surf_last_active_ns < 220000000ull))) {
+        if (surf_active_now) surf_last_active_ns = now;
+        if (surf_active_now && verb_airborne) {
+            surf_phys_airborne = 1;
+            surf_freefall_ticks = 0;
+        }
+        if (has_cur_pos) {
+            if (surf_has_pos && surf_prev_pos_ns && now > surf_prev_pos_ns && (now - surf_prev_pos_ns) <= 140000000ull) {
+                float dx = cur_pos[0] - surf_prev_pos[0];
+                float dy = cur_pos[1] - surf_prev_pos[1];
+                float dz = cur_pos[2] - surf_prev_pos[2];
+                float dt = (float)(now - surf_prev_pos_ns) * 1e-9f;
+                int moved = (fabsf(dx) > 1e-4f || fabsf(dy) > 1e-4f || fabsf(dz) > 1e-4f);
+                if (dt >= 0.012f && dt <= 0.14f && (moved || dt >= 0.055f)) {
+                    float inst_vx = dx / dt, inst_vy = dy / dt, inst_vz = dz / dt;
+                    float ay = (inst_vy - surf_prev_vy) / dt;
+                    float prev_vx = surf_vx, prev_vz = surf_vz;
+                    surf_vx = inst_vx;
+                    surf_vy = inst_vy;
+                    surf_vz = inst_vz;
+                    surf_horiz_spd = hypotf(inst_vx, inst_vz);
+                    if (surf_horiz_spd > surf_peak_spd) surf_peak_spd = surf_horiz_spd;
+                    else surf_peak_spd = surf_peak_spd * 0.90f + surf_horiz_spd * 0.10f;
+
+                    if (surf_active_now && !verb_airborne) {
+                        if (inst_vy > 2.5f) {
+                            surf_phys_airborne = 1;
+                            surf_freefall_ticks = 0;
+                        } else if (inst_vy < -4.0f && ay < -12.0f) {
+                            surf_freefall_ticks++;
+                            if (surf_freefall_ticks >= 3 || (inst_vy < -6.5f && ay < -14.0f))
+                                surf_phys_airborne = 1;
+                        } else {
+                            surf_freefall_ticks = 0;
+                            if (surf_phys_airborne && inst_vy <= 1.2f &&
+                                ((surf_prev_vy < -2.0f && (inst_vy - surf_prev_vy) > 3.5f) ||
+                                 (inst_vy > -2.5f && ay > -9.0f))) {
+                                surf_phys_airborne = 0;
+                            }
+                        }
+                    }
+
+                    uint64_t btns = input_buttons_last();
+                    int surf_hit_cd_ok = !surf_last_bump_ns || (now - surf_last_bump_ns >= 280000000ull);
+                    int b_cancel = (btns & (1ull << B_B)) != 0;
+                    int rebound = (prev_vx * inst_vx + prev_vz * inst_vz) < -1.5f;
+                    int slam_stop = (surf_peak_spd >= 3.5f && (surf_peak_spd - surf_horiz_spd) >= 3.0f &&
+                                     surf_horiz_spd <= surf_peak_spd * 0.42f);
+                    int crash_exit = (!surf_active_now && surf_peak_spd >= 4.0f && surf_horiz_spd <= 1.5f);
+                    if (surf_hit_cd_ok && !b_cancel && !surf_phys_airborne && !verb_airborne && inst_vy <= 2.2f &&
+                        (rebound || slam_stop || crash_exit)) {
+                        float drop = surf_peak_spd - surf_horiz_spd;
+                        if (drop < 2.0f) drop = 2.0f;
+                        float inten = 0.45f + drop / 10.0f;
+                        if (inten > 1.0f) inten = 1.0f;
+                        surf_last_bump_intensity = inten;
+                        surf_last_bump_ns = now;
+                        surf_peak_spd = surf_horiz_spd;
+                        ev |= INPUT_EVENT_SURF_COLLISION;
+                    }
+
+                    surf_prev_vy = inst_vy;
+                    surf_prev_pos[0] = cur_pos[0];
+                    surf_prev_pos[1] = cur_pos[1];
+                    surf_prev_pos[2] = cur_pos[2];
+                    surf_prev_pos_ns = now;
+                }
+            } else if (!surf_has_pos || (surf_prev_pos_ns && now - surf_prev_pos_ns > 140000000ull)) {
+                surf_prev_pos[0] = cur_pos[0];
+                surf_prev_pos[1] = cur_pos[1];
+                surf_prev_pos[2] = cur_pos[2];
+                surf_prev_pos_ns = now;
+                surf_has_pos = 1;
+            }
+        }
+    } else {
+        surf_has_pos = 0;
+        surf_prev_pos_ns = 0;
+        surf_vx = surf_vy = surf_vz = surf_horiz_spd = surf_peak_spd = surf_prev_vy = 0.0f;
+        surf_freefall_ticks = 0;
+        surf_phys_airborne = 0;
+        surf_last_active_ns = 0;
+    }
+    if (surf_active_now && (verb_airborne || surf_phys_airborne)) f |= INPUT_PLAYER_SURF_AIRBORNE;
+
+    static float fall_prev_y, fall_spd_ema;
+    static uint64_t fall_prev_ns, air_start_ns;
+    static int fall_has_y;
+    if (!in_nonplay && verb_airborne && !verb_glide && !verb_swim && !verb_surf && !surf_cam) {
+        if (!air_start_ns) air_start_ns = now;
+        gs.air_fall_ms = (uint32_t)((now - air_start_ns) / 1000000ull);
+        if (has_cur_pos) {
+            if (fall_has_y && fall_prev_ns && now > fall_prev_ns) {
+                float dt = (float)(now - fall_prev_ns) * 1e-9f;
+                if (dt >= 0.008f && dt <= 0.15f) {
+                    float vy_down = (fall_prev_y - cur_pos[1]) / dt;
+                    if (vy_down < 0.0f) vy_down = 0.0f;
+                    if (vy_down > 85.0f) vy_down = 85.0f;
+                    if (fall_spd_ema <= 0.0f && vy_down > 0.0f) fall_spd_ema = vy_down;
+                    else fall_spd_ema += 0.35f * (vy_down - fall_spd_ema);
+                    fall_prev_y = cur_pos[1];
+                    fall_prev_ns = now;
+                } else if (dt > 0.15f) {
+                    fall_prev_y = cur_pos[1];
+                    fall_prev_ns = now;
+                }
+            } else {
+                fall_prev_y = cur_pos[1];
+                fall_prev_ns = now;
+                fall_has_y = 1;
+            }
+        }
+        gs.fall_speed = fall_spd_ema;
+    } else {
+        fall_has_y = 0;
+        fall_prev_ns = 0;
+        fall_spd_ema = 0.0f;
+        air_start_ns = 0;
+        gs.fall_speed = 0.0f;
+        gs.air_fall_ms = 0;
+    }
+
+    if (!in_nonplay && !verb_disarm) {
+        if (bow_equipped && bow_id == prev_bow_id && prev_bow_id != prev_bow_broken_id &&
+            prev_bow_hp > 0 && (gs.bow_hp == 0 || bow_dead)) {
+            ev |= INPUT_EVENT_BOW_BREAK;
+            prev_bow_broken_id = bow_id;
+        } else if (!bow_equipped && prev_bow_id != -1 && prev_bow_id != prev_bow_broken_id &&
+                   prev_bow_active_ns && (now - prev_bow_active_ns < 250000000ull) &&
+                   prev_bow_hp > 0 && prev_bow_hp <= 4) {
+            ev |= INPUT_EVENT_BOW_BREAK;
+            prev_bow_broken_id = prev_bow_id;
+        }
+
+        if (shield_equipped && shield_id == prev_shield_id && prev_shield_id != prev_shield_broken_id &&
+            prev_shield_hp > 0 && (gs.shield_hp == 0 || shield_dead)) {
+            ev |= INPUT_EVENT_SHIELD_BREAK;
+            prev_shield_broken_id = shield_id;
+        } else if (!shield_equipped && prev_shield_id != -1 && prev_shield_id != prev_shield_broken_id &&
+                   prev_shield_active_ns && (now - prev_shield_active_ns < 300000000ull) &&
+                   (prev_shield_hp > 0 || prev_shield_hp == -1)) {
+            ev |= INPUT_EVENT_SHIELD_BREAK;
+            prev_shield_broken_id = prev_shield_id;
+        }
+    }
+
+    if (!in_nonplay && !(ev & INPUT_EVENT_BOW_BREAK) && bow_equipped && bow_id == prev_bow_id) {
+        int bow_hp_shot = prev_bow_hp > 0 && gs.bow_hp > 0 && gs.bow_hp < prev_bow_hp &&
+                          (prev_bow_charging || bow_charging || (f & INPUT_PLAYER_BOW_HAND));
+        int bow_flag_shot = (bow_shot_flag && !prev_bow_shot_flag && (prev_bow_charging || bow_charging)) ||
+                            (prev_bow_charging && !bow_charging && bow_shot_flag);
+        if (bow_hp_shot || bow_flag_shot) ev |= INPUT_EVENT_BOW_FIRE;
+    }
+
+    if (!in_nonplay && !(ev & INPUT_EVENT_SHIELD_BREAK) && shield_equipped) {
+        if (surf_active_now) {
+            if (verb_guard_impact && !prev_shield_impact && (!surf_last_bump_ns || now - surf_last_bump_ns >= 280000000ull)) {
+                surf_last_bump_intensity = 0.80f;
+                surf_last_bump_ns = now;
+                ev |= INPUT_EVENT_SURF_COLLISION;
+            } else if (shield_id == prev_shield_id && prev_shield_hp > 0 && gs.shield_hp > 0 &&
+                       gs.shield_hp < prev_shield_hp) {
+                int32_t dmg = prev_shield_hp - gs.shield_hp;
+                if (dmg >= 2 && (!surf_last_bump_ns || now - surf_last_bump_ns >= 280000000ull)) {
+                    surf_last_bump_intensity = 0.85f;
+                    surf_last_bump_ns = now;
+                    ev |= INPUT_EVENT_SURF_COLLISION;
+                } else {
+                    surf_last_wear_ms = now_ms;
+                }
+            }
+        } else if ((verb_guard_impact && !prev_shield_impact) ||
+                   (shield_id == prev_shield_id && prev_shield_hp > 0 && gs.shield_hp > 0 &&
+                    gs.shield_hp < prev_shield_hp && (f & INPUT_PLAYER_SHIELD_GUARD))) {
+            ev |= INPUT_EVENT_SHIELD_IMPACT;
+        }
+    }
+
+    if (!in_nonplay && !prev_in_nonplay) {
+        uint64_t fuse_att_actor = 0;
+        int fuse_att_target = INPUT_FUSE_TARGET_WEAPON;
+        if (wep_equipped && prev_wep_id != -1 && wep_id == prev_wep_id && wep_att != 0 && wep_att != prev_wep_att) {
+            fuse_att_actor = wep_att;
+            fuse_att_target = INPUT_FUSE_TARGET_WEAPON;
+        } else if (shield_equipped && prev_shield_id != -1 && shield_id == prev_shield_id &&
+                   shield_att != 0 && shield_att != prev_shield_att) {
+            fuse_att_actor = shield_att;
+            fuse_att_target = INPUT_FUSE_TARGET_SHIELD;
+        } else if (bow_equipped && arrow_equipped && arrow_att != 0 && arrow_att != prev_arrow_att &&
+                   (f & (INPUT_PLAYER_BOW_HAND | INPUT_PLAYER_BOW_USING |
+                         INPUT_PLAYER_BOW_DRAWN | INPUT_PLAYER_BOW_CHARGING))) {
+            fuse_att_actor = arrow_att;
+            fuse_att_target = INPUT_FUSE_TARGET_ARROW;
+        }
+        if (fuse_att_actor != 0) {
+            char att_name[48] = {0};
+            last_fuse_heavy = classify_fuse_actor_heavy(fuse_att_actor, fuse_att_target, att_name);
+            last_fuse_target = fuse_att_target;
+            ev |= INPUT_EVENT_FUSE_ATTACH;
+            if (logged_fuse_attach < 24) {
+                logged_fuse_attach++;
+                rt_log("mouse: fuse attached '%s' (target=%s, heavy=%d)", att_name[0] ? att_name : "unknown",
+                       fuse_att_target == INPUT_FUSE_TARGET_WEAPON   ? "weapon"
+                       : fuse_att_target == INPUT_FUSE_TARGET_SHIELD ? "shield"
+                                                                     : "arrow",
+                       last_fuse_heavy);
+            }
+        }
+    }
+
+    if (in_nonplay) {
+        prev_bow_active_ns = 0;
+        prev_shield_active_ns = 0;
+    } else {
+        if ((f & (INPUT_PLAYER_BOW_HAND | INPUT_PLAYER_BOW_DRAWN | INPUT_PLAYER_BOW_CHARGING)) || verb_ranged_atk)
+            prev_bow_active_ns = now;
+        else if (!bow_equipped && now - prev_bow_active_ns >= 250000000ull) prev_bow_active_ns = 0;
+
+        if (f & (INPUT_PLAYER_SHIELD_GUARD | INPUT_PLAYER_SHIELD_SURF | INPUT_PLAYER_SHIELD_IMPACT | INPUT_PLAYER_SHIELD_PARRY))
+            prev_shield_active_ns = now;
+        else if (!shield_equipped && now - prev_shield_active_ns >= 300000000ull) prev_shield_active_ns = 0;
+    }
+    prev_bow_id = bow_id;
+    prev_bow_hp = gs.bow_hp;
+    prev_shield_id = shield_id;
+    prev_shield_hp = gs.shield_hp;
+    prev_shield_impact = in_nonplay ? 0 : verb_guard_impact;
+    prev_bow_charging = (in_nonplay || !bow_equipped) ? 0 : (bow_charging || verb_drawn_bow);
+    prev_bow_shot_flag = (in_nonplay || !bow_equipped) ? 0 : bow_shot_flag;
+    prev_wep_id = wep_id;
+    prev_wep_att = wep_att;
+    prev_shield_att = shield_att;
+    prev_arrow_att = arrow_att;
+    prev_in_nonplay = in_nonplay;
+
+    gs.fuse_heavy = last_fuse_heavy;
+    gs.fuse_target = last_fuse_target;
+    gs.surf_speed = surf_active_now ? surf_horiz_spd : 0.0f;
+    gs.surf_collision_intensity = surf_last_bump_intensity;
+    gs.surf_wear_ms = surf_last_wear_ms;
+    gs.flags = f;
+    if (gs_out) *gs_out = gs;
+    if (events_out) *events_out = ev;
+    return f;
+
+out_empty:
+    cached_verbs_found = 0;
+    memcpy(cached_verbs, v_arr, sizeof v_arr);
+    if (gs_out) *gs_out = gs;
+    if (events_out) *events_out = 0;
+    return 0;
+}
+
+static void player_state_poll_cached(InputGameplayState *out) {
+    static InputGameplayState cached = {.bow_hp = -1, .bow_hp_max = -1, .bow_arrows = 1, .shield_hp = -1, .shield_hp_max = -1};
+    static uint64_t at;
+    uint64_t now = plat_now_ns();
+    plat_mutex_lock(&gs_lock);
+    if (!at || now - at >= 4000000ull) {
+        uint32_t ev = 0;
+        player_state_sample(&cached, &ev);
+        if (ev) __atomic_fetch_or(&pending_gameplay_events, ev, __ATOMIC_ACQ_REL);
+        at = now;
+    }
+    if (out) *out = cached;
+    plat_mutex_unlock(&gs_lock);
+}
+
+static uint32_t player_state(void) {
+    InputGameplayState gs;
+    player_state_poll_cached(&gs);
+    return gs.flags;
 }
 
 // The player's state for this camera step, read again every 50 ms (each read costs memory queries), and its changes in
 // the log (the first reads, then each change, 40 lines)
 static uint32_t player_state_logged(void) {
-    plat_mutex_lock(&player_lock);
-    player_refresh_locked();
-    uint32_t f = player_cache.f;
-    plat_mutex_unlock(&player_lock);
+    static uint32_t last = ~0u, f;
+    static uint64_t at;
+    static int lines;
+    uint64_t now = plat_now_ns();
+    if (at && now - at < 50000000ull) return f;
+    at = now;
+    f = player_state();
+    if (f != last && lines < 40) {
+        lines++;
+        rt_log("mouse: player %s%s%s", f & PLAYER_FOUND ? "found" : "not found",
+               f & PLAYER_ABILITY ? ", using an ability (ability camera gains)" : "",
+               f & PLAYER_BOW ? ", bow in hand" : "");
+    }
+    last = f;
     return f;
 }
 
 int input_player_verbs(int v[5]) {
-    plat_mutex_lock(&player_lock);
-    player_refresh_locked();
-    if (v) memcpy(v, player_cache.verbs, sizeof player_cache.verbs);
-    int found = player_cache.found;
-    plat_mutex_unlock(&player_lock);
+    player_state_poll_cached(NULL);
+    plat_mutex_lock(&gs_lock);
+    if (v) memcpy(v, cached_verbs, sizeof cached_verbs);
+    int found = cached_verbs_found;
+    plat_mutex_unlock(&gs_lock);
     return found;
 }
 
 int input_player_bow_recent(void) {
-    plat_mutex_lock(&player_lock);
-    player_refresh_locked();
+    player_state_poll_cached(NULL);
     uint64_t now = plat_now_ns();
-    uint64_t last = player_cache.last_bow_ns;
-    plat_mutex_unlock(&player_lock);
+    plat_mutex_lock(&gs_lock);
+    uint64_t last = cached_last_bow_ns;
+    plat_mutex_unlock(&gs_lock);
     return last && now >= last && now - last < BOW_SOUND_WINDOW_NS;
 }
 
@@ -475,6 +1307,7 @@ static void camera_input(Cpu *c) {
     int accept = !(flags & 1) && !input_direct_mouse_selector_active();
     __atomic_store_n(&accepts_mouse, accept, __ATOMIC_RELAXED);
     __atomic_store_n(&last_update, plat_now_ns(), __ATOMIC_RELEASE);
+    __atomic_store_n(&last_update_frame, __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
     MouseSample next = {.object = c->x[20], .when = plat_now_ns(), .camera_enabled = accept};
     memcpy(&next.pad[0], &c->v[rx], sizeof(float));
     memcpy(&next.pad[1], &c->v[10], sizeof(float));
@@ -1269,9 +2102,12 @@ static void camera_load(Cpu *c) {
     case MODE_TALK_MANUAL:
         mapped = INPUT_CAM_DISABLED;
         break;
-    case MODE_CLIMB:
     case MODE_WAKEBOARD:
     case MODE_SHIELD:
+        __atomic_store_n(&surf_cam_at, plat_now_ns(), __ATOMIC_RELEASE);
+        mapped = INPUT_CAM_FREE_ROAM;
+        break;
+    case MODE_CLIMB:
     case MODE_WATERFALL:
     case MODE_TAIL:
         mapped = INPUT_CAM_FREE_ROAM;
@@ -1365,8 +2201,57 @@ int input_camera_context(void) {
     if (cam_alive) return INPUT_CAM_FREE_ROAM;
     return INPUT_CAM_UNCLASSIFIED;
 }
+
+int input_camera_playable(void) {
+    static int patch_id = -2;
+    if (patch_id == -2) patch_id = rt_patch_set("mouse_direct");
+    if (patch_id < 0 || !rt_patch_enabled(patch_id)) return 1;
+    uint64_t now = plat_now_ns();
+    if (hand_active(now)) return 1;
+    uint64_t kat = __atomic_load_n(&cam_kind_at, __ATOMIC_ACQUIRE);
+    int kind = (kat && now - kat < 150000000ull) ? __atomic_load_n(&cam_kind, __ATOMIC_RELAXED) : INPUT_CAM_UNCLASSIFIED;
+    if (kind == INPUT_CAM_DISABLED) return 0;
+    uint64_t last = __atomic_load_n(&last_update, __ATOMIC_ACQUIRE);
+    if (!last) return 0;
+    uint64_t lframe = __atomic_load_n(&last_update_frame, __ATOMIC_ACQUIRE);
+    uint64_t cframe = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (now - last >= 180000000ull && cframe - lframe >= 4) return 0;
+    return 1;
+}
+
+uint32_t input_player_state(void) {
+    InputGameplayState gs;
+    input_gameplay_state(&gs);
+    return gs.flags;
+}
+
+void input_gameplay_state(InputGameplayState *out) {
+    if (!out) return;
+    static int patch_id = -2;
+    if (patch_id == -2) patch_id = rt_patch_set("mouse_direct");
+    if (patch_id < 0 || !rt_patch_enabled(patch_id)) {
+        *out = (InputGameplayState){.bow_hp = -1, .bow_hp_max = -1, .bow_arrows = 1, .shield_hp = -1, .shield_hp_max = -1};
+        return;
+    }
+    player_state_poll_cached(out);
+}
+
+uint32_t input_take_gameplay_events(void) {
+    return __atomic_exchange_n(&pending_gameplay_events, 0, __ATOMIC_ACQ_REL);
+}
+
+int input_has_gameplay_events(void) {
+    return __atomic_load_n(&pending_gameplay_events, __ATOMIC_RELAXED) != 0;
+}
 #else
 int input_camera_context(void) { return INPUT_CAM_UNCLASSIFIED; }
+int input_camera_playable(void) { return 0; }
+uint32_t input_player_state(void) { return 0; }
+void input_gameplay_state(InputGameplayState *out) {
+    if (out) *out = (InputGameplayState){.bow_hp = -1, .bow_hp_max = -1, .bow_arrows = 1, .shield_hp = -1, .shield_hp_max = -1};
+}
+uint32_t input_take_gameplay_events(void) { return 0; }
+int input_has_gameplay_events(void) { return 0; }
 int input_player_verbs(int v[5]) {
     if (v) for (int i = 0; i < 5; i++) v[i] = -1;
     return 0;

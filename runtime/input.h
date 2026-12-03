@@ -44,7 +44,73 @@ enum {
 };
 int input_camera_context(void);
 int input_gameplay_active(void);
-// Player action verbs (1.4.3 only; returns 1 when Link is found, 0 with v filled to -1 otherwise). Cached up to 50 ms; any thread.
+int input_camera_playable(void);
+enum {
+    INPUT_PLAYER_FOUND           = 1u << 0,
+    INPUT_PLAYER_ABILITY         = 1u << 1,   // VERB_USE_SPECIAL_POWER (61)
+    INPUT_PLAYER_BOW_HAND        = 1u << 2,   // Bow actively in Link's hand (slot 3 Drawn & unhidden, or UseBow/DrawnBow)
+    INPUT_PLAYER_BOW_DRAWN       = 1u << 3,   // VERB_DRAWN_BOW (205): bowstring at full draw
+    INPUT_PLAYER_SHIELD_SURF     = 1u << 4,   // VERB_SURF / VERB_WAKEBOARDING / MODE_SHIELD camera active
+    INPUT_PLAYER_BOW_EQUIPPED    = 1u << 5,   // Bow slot (slot 3) has a live equipped bow
+    INPUT_PLAYER_SHIELD_EQUIPPED = 1u << 6,   // Shield slot (slot 4) has a live equipped shield
+    INPUT_PLAYER_SHIELD_DRAWN    = 1u << 7,   // Shield slot (slot 4) is drawn in hand
+    INPUT_PLAYER_SHIELD_GUARD    = 1u << 8,   // Shield equipped & actively guarding
+    INPUT_PLAYER_SHIELD_IMPACT   = 1u << 9,   // Shield block / parry impact verb active
+    INPUT_PLAYER_SHIELD_PARRY    = 1u << 10,  // VERB_PARRY (120) active
+    INPUT_PLAYER_NON_BOW_ACTION  = 1u << 11,  // Swimming, climbing, diving, carrying, throwing, etc. (cannot draw bow)
+    INPUT_PLAYER_IN_EVENT        = 1u << 12,  // Cutscene / event / dialogue verb active (Talk, Listen, WaitForEvent)
+    INPUT_PLAYER_WEAPON_DRAWN      = 1u << 13,  // Melee weapon in slot 0 is drawn in hand
+    INPUT_PLAYER_LOCK_ON           = 1u << 14,  // Lock-on verb active (LockOnWait / LockOnMove / LockOnFrontMove / LockOnBackMove)
+    INPUT_PLAYER_BOW_USING         = 1u << 15,  // VERB_USE_BOW (59) active while bow equipped
+    INPUT_PLAYER_BOW_CHARGING      = 1u << 16,  // EquipmentUserComponent +0x965 / +0x960 bit 5: bowstring actively drawing
+    INPUT_PLAYER_NON_SHIELD_ACTION = 1u << 17,  // Swimming, gliding, climbing, diving, carrying, etc. (never weapon-drawn)
+    INPUT_PLAYER_AIRBORNE_BOW      = 1u << 18,  // Airborne / bullet-time bow aiming (Jump, Fall, Hover*)
+    INPUT_PLAYER_TWO_HAND_WEAPON   = 1u << 19,  // Two-handed melee weapon (Lsword/Spear) drawn in Link's hands
+    INPUT_PLAYER_AIRBORNE          = 1u << 20,  // Link is mid-air (Jump, Fall, Hover*, FallAttack)
+    INPUT_PLAYER_FUSE_AIM          = 1u << 21,  // Fuse (OneTouchBond / ScraBuild) targeting active
+    INPUT_PLAYER_SURF_AIRBORNE     = 1u << 22,  // Link is mid-air during shield surfing
+    INPUT_PLAYER_SPRINTING         = 1u << 23,  // Link is actively sprinting/dashing (sprint button held & consuming stamina)
+    INPUT_PLAYER_SWIMMING          = 1u << 24,  // Link is swimming/diving in deep water (VERB_SWIM / WATER_DIVE / WATER_JUMP)
+    INPUT_PLAYER_LANDING           = 1u << 25,  // Link just touched down from a jump/fall (VERB_LAND / VERB_SLIDE_LAND)
+    INPUT_PLAYER_RIDING            = 1u << 26,  // Link is riding a horse (VERB_RIDE)
+    INPUT_PLAYER_GLIDING           = 1u << 27,  // Link is actively paragliding (VERB_GLIDE / VERB_PARASAIL_GLIDE / VERB_HANGING_FLIGHT)
+    INPUT_PLAYER_CLIMBING          = 1u << 28,  // Link is climbing a surface/wall (VERB_CLIMB / VERB_CLAMBER / VERB_DASH_UP, excl ladder)
+    INPUT_PLAYER_LADDER            = 1u << 29,  // Link is climbing a ladder (VERB_CLIMB_LADDER)
+    INPUT_PLAYER_FAST_DIVE         = 1u << 30,  // Link is actively diving mid-air (VERB_AIR_DIVE / VERB_GUIDE_DIVE / VERB_FALL_ATTACK)
+};
+enum {
+    INPUT_EVENT_SHIELD_IMPACT  = 1u << 0,  // Block / parry hit detected
+    INPUT_EVENT_SHIELD_BREAK   = 1u << 1,  // Equipped shield shattered
+    INPUT_EVENT_BOW_BREAK      = 1u << 2,  // Equipped bow shattered
+    INPUT_EVENT_BOW_FIRE       = 1u << 3,  // Equipped bow fired / released arrow(s)
+    INPUT_EVENT_FUSE_ATTACH    = 1u << 4,  // Object fused to weapon, shield, or arrow
+    INPUT_EVENT_SURF_COLLISION = 1u << 5,  // Wall / obstacle collision bump while shield surfing
+};
+enum {
+    INPUT_FUSE_TARGET_WEAPON = 0,
+    INPUT_FUSE_TARGET_SHIELD = 1,
+    INPUT_FUSE_TARGET_ARROW  = 2,
+};
+typedef struct {
+    uint32_t flags;
+    int32_t bow_hp;
+    int32_t bow_hp_max;
+    int32_t bow_arrows;
+    int32_t shield_hp;
+    int32_t shield_hp_max;
+    int32_t fuse_heavy;
+    int32_t fuse_target;
+    float surf_speed;
+    float surf_collision_intensity;
+    uint32_t surf_wear_ms;
+    float fall_speed;
+    uint32_t air_fall_ms;
+} InputGameplayState;
+uint32_t input_player_state(void);
+void input_gameplay_state(InputGameplayState *out);
+uint32_t input_take_gameplay_events(void);
+int input_has_gameplay_events(void);
+// Player action verbs (1.4.3 only; returns 1 when Link is found, 0 with v filled to -1 otherwise). Cached; any thread.
 int input_player_verbs(int v[5]);
 // 1 when Link had a bow verb (58/59/205) within the last 500 ms (1.4.3 only; 0 otherwise). Any thread.
 int input_player_bow_recent(void);
@@ -64,6 +130,8 @@ int menu_cursor_menu(void);
 int menu_cursor_strip(void);
 // The Purah Pad's camera is open: its frame and pointer without the map the Scope has. 0 with the menu cursor off.
 int menu_cursor_camera(void);
+// Cutscene / fade / dialogue / menu / hidden-HUD non-playable state detected from 1.4.3 ScreenMgr (0 on older builds).
+int menu_cursor_nonplay(void);
 // menu_cursor.c, the game's menus by name for quicksave.c (game thread, 1.4.3): a screen of that layout is open; the
 // screen with the focus box (its layout name) and the focused node, 0 with none; the focused screen's shown button of
 // parts layout parts with root pane root (usable_out: it can be pressed), 0 none; the load list's first entry with a
@@ -93,6 +161,7 @@ void input_block(int on);
 // it closes (nothing until every button and stick direction is released). Independent of input_block.
 void input_menu(int open);
 int input_host_menu_open(void);
+int input_is_blocked(void);
 // The gamepad alone, for the menu: Switch button bits and the left stick (up +y). 0 without a connected gamepad.
 // Minus+Plus combo and the neutral pad while the menu is open (input_map.c, window-system free): *held is the caller's memory
 // of the combo, sticks are lx, ly, rx, ry. Returns 1 in the poll where the combo goes down (toggle the menu once).
@@ -150,8 +219,21 @@ int input_cursor_released(void);   // Esc or a non-client activation released th
 int input_rumble(uint16_t low, uint16_t high, uint32_t ms);
 // Motor value for a normalised amplitude: pow(a, curve) * strength, saturated to 0..65535. Pure.
 uint16_t rumble_motor(float a, float curve, float strength);
-// TOTK_RUMBLE_TRIGGERS=1: input_rumble also drives the impulse triggers (Xbox) with the high motor's value.
-int input_rumble_triggers_enabled(void);
+// 1 when TOTK_HD_RUMBLE is enabled and TOTK_HAPTICS_MODE is "extended" (default); 0 otherwise. Any thread.
+int input_haptics_extended(void);
+enum {
+    INPUT_SPEAKER_BOTH       = 0,
+    INPUT_SPEAKER_CONTROLLER = 1,
+    INPUT_SPEAKER_GAME       = 2,
+};
+// Live TOTK_SPEAKER_ROUTING setting (INPUT_SPEAKER_*). Any thread.
+int input_speaker_routing(void);
+// Synchronize TOTK_SPEAKER_ROUTING & TOTK_HAPTICS_MODE to RenHDrum dualsense_game_sounds. Main/UI thread.
+void input_sync_speaker_routing(void);
+// 1 when cutscenes, Blood Moon, non-playable UI/menus, or Vanilla mode should suppress custom audio-VCM. Any thread.
+int input_haptics_suppressed(void);
+// Combined 0..1 gain for audio-driven VCM (0 during cutscenes/Vanilla/active Switch HD Rumble, smooth release after).
+float input_audio_vcm_gain(void);
 // Shut down input and release controllers cleanly before plat_exit (ExitProcess skips atexit). Idempotent.
 void input_shutdown(void);
 
