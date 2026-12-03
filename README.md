@@ -42,8 +42,8 @@ The F1 Controls menu adds live controls for HD Rumble, Haptics Mode, Speaker Rou
 ## Credits & Licenses
 
 - **[TotK Recomp](https://github.com/valentderah/totk-pc-recomp)** — upstream static recompilation project (MIT)
-- **DualSense adaptive triggers** — originally contributed by [@Midzer00](https://github.com/Midzer00) ([tmateus7/totk-pc-recomp#1](https://github.com/tmateus7/totk-pc-recomp/pull/1)), who established the DualSense adaptive trigger support, configuration integration, and `cfg_probe.c` test foundation later expanded to RenHDrum's game-reactive presets
 - **[RenHDrum](https://github.com/trzz1214/RenHDrum)** v0.7.1 by Three-Dola ([@trzz1214](https://github.com/trzz1214)) — HD Rumble and DualSense haptics library (`renhdrum.dll` / `librenhdrum.so`, `runtime/renhdrum.h`), dual-licensed under MIT OR Apache-2.0 (`Copyright (c) 2026 Three-Dola`)
+- **DualSense adaptive triggers** — originally contributed by [@Midzer00](https://github.com/Midzer00) ([tmateus7/totk-pc-recomp#1](https://github.com/tmateus7/totk-pc-recomp/pull/1)), who established the DualSense adaptive trigger support, configuration integration, and `cfg_probe.c` test foundation later expanded to RenHDrum's game-reactive presets
 - **RenHDrum TotK integration** by Three-Dola ([@trzz1214](https://github.com/trzz1214)) — game-side bridge (`runtime/renhdrum_recomp_bridge.c` / `.h`), `RenHdcOption` schema driving the F1 **HD Rumble** menu layout, controller speaker sound routing (**HD Haptics+** / `dualsense_game_sounds` and `totk_sound_rules.h`), and reference gameplay trigger hooks (`totk_trigger.c`, including shield impact edges and Zonai Flame Emitter / Cannon feedback)
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [LICENSE](LICENSE) for full license details. TotK Recomp is an independent, non-commercial fan project, not affiliated with or endorsed by Nintendo.
